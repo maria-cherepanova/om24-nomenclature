@@ -16,7 +16,7 @@ app.use(helmet({
   contentSecurityPolicy: false,
   crossOriginEmbedderPolicy: false,
   crossOriginResourcePolicy: { policy: 'cross-origin' },
-  frameguard: false
+  xFrameOptions: false
 }));
 app.use(compression());
 app.use(cors());
