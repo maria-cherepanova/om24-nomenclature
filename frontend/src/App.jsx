@@ -1,0 +1,457 @@
+import React, { useState, useEffect } from 'react';
+import {
+  Sparkles, PackagePlus, Search, AlertTriangle, CheckCircle2,
+  Download, Trash2, Send, Sun, Moon, ChevronDown, ChevronUp, FileSpreadsheet
+} from 'lucide-react';
+
+const EMPTY_FORM = {
+  sourceType: 'text',
+  sourceInput: '',
+  name: '',
+  fullName1C: '',
+  brand: '',
+  article: '',
+  barcode: '',
+  unit: 'шт',
+  packQty: 1,
+  priceIn: '',
+  vatRate: '20%',
+  category1C: '',
+  nomenclatureType: 'Товар',
+  uktzed: '',
+  dk021: '',
+  weightKg: '',
+  description: '',
+  duplicateMatch: null,
+  confidence: {}
+};
+
+const EXAMPLES = [
+  'Папір А4 SvetoCopy 80г/м2 500 арк пач 185 грн',
+  'Рукавички нітрилові чорні L 100 шт/уп Mercator',
+  'https://rozetka.com.ua/ua/logitech-mx-master-3s-graphite/p352148902/',
+  '4820001234567'
+];
+
+export default function App() {
+  const [theme, setTheme] = useState('light');
+  const [smartInput, setSmartInput] = useState('');
+  const [extracting, setExtracting] = useState(false);
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [showTechFields, setShowTechFields] = useState(false);
+  const [products, setProducts] = useState([]);
+  const [presets, setPresets] = useState([]);
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [user, setUser] = useState(null);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const ssoToken = params.get('ssoToken');
+    if (ssoToken) {
+      fetch('/api/sso/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ssoToken })
+      })
+        .then(r => r.ok ? r.json() : null)
+        .then(data => { if (data?.user) setUser(data.user); })
+        .catch(() => {});
+    }
+    loadProducts();
+    fetch('/api/presets').then(r => r.json()).then(setPresets).catch(() => {});
+  }, []);
+
+  const loadProducts = async () => {
+    const res = await fetch('/api/products');
+    if (res.ok) setProducts(await res.json());
+  };
+
+  const handleSmartExtract = async (customInput) => {
+    const val = (customInput ?? smartInput).trim();
+    if (!val) return;
+    setExtracting(true);
+    try {
+      const res = await fetch('/api/products/smart-extract', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: val })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setForm({
+          ...EMPTY_FORM,
+          ...data,
+          priceIn: data.priceIn ?? '',
+          weightKg: data.weightKg ?? ''
+        });
+      }
+    } finally {
+      setExtracting(false);
+    }
+  };
+
+  const handleSave = async (targetStatus = 'draft') => {
+    if (!form.name.trim()) return;
+    setSaving(true);
+    try {
+      const res = await fetch('/api/products', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...form,
+          status: targetStatus,
+          duplicateCode1C: form.duplicateMatch?.code1C || null,
+          duplicateName1C: form.duplicateMatch?.name || null,
+          createdByEmail: user?.email || null,
+          createdByName: user?.name || null
+        })
+      });
+      if (res.ok) {
+        setForm(EMPTY_FORM);
+        setSmartInput('');
+        await loadProducts();
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleUpdateStatus = async (id, status) => {
+    await fetch(`/api/products/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status })
+    });
+    loadProducts();
+  };
+
+  const handleDelete = async (id) => {
+    await fetch(`/api/products/${id}`, { method: 'DELETE' });
+    loadProducts();
+  };
+
+  const exportCsv = () => {
+    const headers = ['Название', 'Полное наименование 1С', 'Бренд', 'Артикул', 'Штрихкод', 'Ед.', 'Фасовка', 'Цена', 'НДС', 'Папка 1С', 'УКТ ЗЕД', 'ДК 021:2015', 'Статус'];
+    const rows = filteredProducts.map(p => [
+      p.name, p.fullName1C || '', p.brand || '', p.article || '', p.barcode || '',
+      p.unit, p.packQty, p.priceIn ?? '', p.vatRate, p.category1C || '', p.uktzed || '', p.dk021 || '', p.status
+    ]);
+    const csv = [headers, ...rows].map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(';')).join('\n');
+    const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `nomenclature_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+  };
+
+  const filteredProducts = products.filter(p => {
+    if (statusFilter !== 'all' && p.status !== statusFilter) return false;
+    if (searchQuery) {
+      const q = searchQuery.toLowerCase();
+      return (
+        p.name.toLowerCase().includes(q) ||
+        (p.article || '').toLowerCase().includes(q) ||
+        (p.brand || '').toLowerCase().includes(q)
+      );
+    }
+    return true;
+  });
+
+  const renderConfidence = (key) => {
+    const c = form.confidence?.[key];
+    if (!c) return null;
+    if (c === 'high') return <span className="badge badge-high">Авто</span>;
+    if (c === 'review') return <span className="badge badge-review">Проверь</span>;
+    return <span className="badge badge-low">Уточнить</span>;
+  };
+
+  const statusLabel = (s) => {
+    if (s === 'ready_for_1c') return <span className="badge badge-high">Готово к 1С</span>;
+    if (s === 'synced_1c') return <span className="badge badge-high">В 1С</span>;
+    if (s === 'review') return <span className="badge badge-review">На проверке</span>;
+    return <span className="badge badge-neutral">Черновик</span>;
+  };
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand">
+          <div className="brand-icon"><PackagePlus size={22} /></div>
+          <div>
+            <h1>Мастер номенклатуры 1С</h1>
+            <p>Быстрое создание карточек товара из ссылок, счетов, прайсов и текста</p>
+          </div>
+        </div>
+        <div className="topbar-actions">
+          {user && <span className="badge badge-neutral">{user.name || user.email}</span>}
+          <button className="btn btn-sm" onClick={() => setTheme(t => t === 'light' ? 'dark' : 'light')}>
+            {theme === 'light' ? <Moon size={15} /> : <Sun size={15} />}
+            {theme === 'light' ? 'Тёмная' : 'Светлая'}
+          </button>
+        </div>
+      </header>
+
+      {/* Smart Input */}
+      <section className="card smart-box">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 15 }}>
+          <Sparkles size={18} color="var(--primary)" />
+          Вставьте ссылку, строку из счёта/прайса, артикул или штрихкод
+        </div>
+        <div className="smart-input-row">
+          <input
+            className="input smart-input"
+            placeholder="Например: Папір А4 SvetoCopy 80г/м2 500 арк пач 185 грн  или  https://..."
+            value={smartInput}
+            onChange={e => setSmartInput(e.target.value)}
+            onKeyDown={e => e.key === 'Enter' && handleSmartExtract()}
+          />
+          <button className="btn btn-primary" onClick={() => handleSmartExtract()} disabled={extracting}>
+            <Sparkles size={16} />
+            {extracting ? 'Анализ...' : 'Распознать'}
+          </button>
+        </div>
+        <div className="chips">
+          <span style={{ fontSize: 12, color: 'var(--text-muted)', alignSelf: 'center' }}>Примеры:</span>
+          {EXAMPLES.map((ex, idx) => (
+            <button
+              key={idx}
+              className="chip"
+              onClick={() => { setSmartInput(ex); handleSmartExtract(ex); }}
+            >
+              {ex.length > 48 ? ex.slice(0, 48) + '...' : ex}
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* Duplicate Warning */}
+      {form.duplicateMatch && (
+        <div className="alert-dup">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <AlertTriangle size={20} color="var(--warning)" />
+            <div>
+              <strong>Возможный дубль в 1С!</strong> Код <code>{form.duplicateMatch.code1C}</code> — {form.duplicateMatch.name}
+            </div>
+          </div>
+          <button className="btn btn-sm" onClick={() => setForm(f => ({ ...f, duplicateMatch: null }))}>
+            Всё равно создать новый
+          </button>
+        </div>
+      )}
+
+      {/* Product Card Builder */}
+      <div className="grid-2">
+        <section className="card">
+          <h3 style={{ margin: '0 0 14px', fontSize: 15 }}>Основные данные товара</h3>
+          <div className="field-grid">
+            <div className="field full">
+              <label className="field-label">
+                <span>Рабочее название</span>
+                {renderConfidence('name')}
+              </label>
+              <input
+                className="input"
+                value={form.name}
+                onChange={e => setForm({ ...form, name: e.target.value })}
+                placeholder="Название товара"
+              />
+              {form.fullName1C && (
+                <div className="preview-1c">
+                  <span style={{ color: 'var(--text-muted)' }}>Стандарт для 1С: </span>
+                  <strong>{form.fullName1C}</strong>
+                </div>
+              )}
+            </div>
+
+            <div className="field">
+              <label className="field-label"><span>Бренд</span></label>
+              <input className="input" value={form.brand} onChange={e => setForm({ ...form, brand: e.target.value })} placeholder="Например, SvetoCopy" />
+            </div>
+
+            <div className="field">
+              <label className="field-label"><span>Артикул поставщика</span></label>
+              <input className="input" value={form.article} onChange={e => setForm({ ...form, article: e.target.value })} placeholder="SKU / Артикул" />
+            </div>
+
+            <div className="field">
+              <label className="field-label"><span>Штрихкод (EAN)</span></label>
+              <input className="input" value={form.barcode} onChange={e => setForm({ ...form, barcode: e.target.value })} placeholder="482..." />
+            </div>
+
+            <div className="field">
+              <label className="field-label"><span>Входящая цена, грн</span></label>
+              <input className="input" type="number" step="0.01" value={form.priceIn} onChange={e => setForm({ ...form, priceIn: e.target.value })} placeholder="0.00" />
+            </div>
+
+            <div className="field">
+              <label className="field-label"><span>Единица измерения</span>{renderConfidence('unit')}</label>
+              <select className="select" value={form.unit} onChange={e => setForm({ ...form, unit: e.target.value })}>
+                <option value="шт">шт</option>
+                <option value="пач">пач</option>
+                <option value="уп">уп</option>
+                <option value="рул">рул</option>
+                <option value="кор">кор</option>
+                <option value="л">л</option>
+                <option value="кг">кг</option>
+              </select>
+            </div>
+
+            <div className="field">
+              <label className="field-label"><span>Кол-во в упаковке</span></label>
+              <input className="input" type="number" value={form.packQty} onChange={e => setForm({ ...form, packQty: e.target.value })} />
+            </div>
+          </div>
+        </section>
+
+        <section className="card">
+          <h3 style={{ margin: '0 0 14px', fontSize: 15 }}>Реквизиты 1С (автоподстановка)</h3>
+          <div className="field-grid">
+            <div className="field full">
+              <label className="field-label"><span>Папка / Группа в 1С</span>{renderConfidence('category1C')}</label>
+              <select className="select" value={form.category1C} onChange={e => setForm({ ...form, category1C: e.target.value })}>
+                <option value="">Выберите группу...</option>
+                {presets.map(p => (
+                  <option key={p.id} value={p.category1C}>{p.category1C}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="field">
+              <label className="field-label"><span>УКТ ЗЕД</span>{renderConfidence('uktzed')}</label>
+              <input className="input" value={form.uktzed} onChange={e => setForm({ ...form, uktzed: e.target.value })} placeholder="4802 56 20 00" />
+            </div>
+
+            <div className="field">
+              <label className="field-label"><span>Ставка НДС</span></label>
+              <select className="select" value={form.vatRate} onChange={e => setForm({ ...form, vatRate: e.target.value })}>
+                <option value="20%">20%</option>
+                <option value="7%">7%</option>
+                <option value="0%">0%</option>
+                <option value="Без НДС">Без НДС</option>
+              </select>
+            </div>
+          </div>
+
+          <button
+            className="btn btn-sm"
+            style={{ marginTop: 12 }}
+            onClick={() => setShowTechFields(s => !s)}
+          >
+            {showTechFields ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+            Дополнительные реквизиты (ДК 021:2015, вес)
+          </button>
+
+          {showTechFields && (
+            <div className="field-grid" style={{ marginTop: 12 }}>
+              <div className="field">
+                <label className="field-label"><span>Код ДК 021:2015</span></label>
+                <input className="input" value={form.dk021} onChange={e => setForm({ ...form, dk021: e.target.value })} placeholder="30197630-1" />
+              </div>
+              <div className="field">
+                <label className="field-label"><span>Вес, кг</span></label>
+                <input className="input" type="number" step="0.01" value={form.weightKg} onChange={e => setForm({ ...form, weightKg: e.target.value })} placeholder="0.00" />
+              </div>
+            </div>
+          )}
+
+          <div style={{ display: 'flex', gap: 10, marginTop: 18 }}>
+            <button className="btn" style={{ flex: 1 }} onClick={() => handleSave('draft')} disabled={saving || !form.name}>
+              Сохранить черновик
+            </button>
+            <button className="btn btn-success" style={{ flex: 1 }} onClick={() => handleSave('ready_for_1c')} disabled={saving || !form.name}>
+              <Send size={15} />
+              В очередь 1С
+            </button>
+          </div>
+        </section>
+      </div>
+
+      {/* Queue / Drafts Table */}
+      <section className="card">
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 14 }}>
+          <h3 style={{ margin: 0, fontSize: 15 }}>Очередь и созданные карточки ({filteredProducts.length})</h3>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ position: 'relative' }}>
+              <input
+                className="input"
+                style={{ paddingLeft: 32, width: 220 }}
+                placeholder="Поиск..."
+                value={searchQuery}
+                onChange={e => setSearchQuery(e.target.value)}
+              />
+              <Search size={15} style={{ position: 'absolute', left: 10, top: 11, color: 'var(--text-muted)' }} />
+            </div>
+            <select className="select" style={{ width: 160 }} value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
+              <option value="all">Все статусы</option>
+              <option value="draft">Черновики</option>
+              <option value="ready_for_1c">Готово к 1С</option>
+              <option value="synced_1c">В 1С</option>
+            </select>
+            <button className="btn btn-sm" onClick={exportCsv}>
+              <FileSpreadsheet size={15} />
+              Экспорт CSV
+            </button>
+          </div>
+        </div>
+
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Название</th>
+                <th>Артикул / Бренд</th>
+                <th>Ед.</th>
+                <th>Группа 1С</th>
+                <th>УКТ ЗЕД</th>
+                <th>Статус</th>
+                <th style={{ textAlign: 'right' }}>Действия</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredProducts.length === 0 ? (
+                <tr>
+                  <td colSpan={7} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 28 }}>
+                    Пока нет карточек. Вставьте ссылку или текст товара выше, чтобы создать первую.
+                  </td>
+                </tr>
+              ) : filteredProducts.map(p => (
+                <tr key={p.id}>
+                  <td>
+                    <div style={{ fontWeight: 600 }}>{p.name}</div>
+                    {p.fullName1C && p.fullName1C !== p.name && (
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{p.fullName1C}</div>
+                    )}
+                  </td>
+                  <td>{[p.article, p.brand].filter(Boolean).join(' · ') || '—'}</td>
+                  <td>{p.unit}{p.packQty > 1 ? ` (${p.packQty})` : ''}</td>
+                  <td style={{ fontSize: 12.5 }}>{p.category1C || '—'}</td>
+                  <td><code>{p.uktzed || '—'}</code></td>
+                  <td>{statusLabel(p.status)}</td>
+                  <td style={{ textAlign: 'right' }}>
+                    <div style={{ display: 'inline-flex', gap: 6 }}>
+                      {p.status === 'draft' && (
+                        <button className="btn btn-sm" title="Отправить в очередь 1С" onClick={() => handleUpdateStatus(p.id, 'ready_for_1c')}>
+                          <CheckCircle2 size={14} color="var(--success)" />
+                        </button>
+                      )}
+                      <button className="btn btn-sm" title="Удалить" onClick={() => handleDelete(p.id)}>
+                        <Trash2 size={14} color="var(--danger)" />
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+}
