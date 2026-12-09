@@ -113,8 +113,35 @@ body {
 
 .smart-input-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   margin-top: 10px;
+}
+
+.smart-input-row .smart-input {
+  flex: 1 1 320px;
+  min-width: 200px;
+}
+
+.web-result-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.web-result-row:hover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
 }
 
 .input, .select, .textarea {

@@ -775,7 +775,7 @@ export default function App() {
 
       {/* Web Search Results Panel */}
       {webResults.length > 0 && (
-        <section className="card" style={{ border: '1px solid var(--primary)' }}>
+        <section className="card" style={{ border: '1px solid var(--primary)', overflow: 'hidden' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
             <strong style={{ fontSize: 14, display: 'flex', alignItems: 'center', gap: 7 }}>
               <Globe size={16} color="var(--primary)" />
@@ -783,16 +783,24 @@ export default function App() {
             </strong>
             <button className="btn btn-sm" onClick={() => setWebResults([])}><X size={14} /></button>
           </div>
-          <div style={{ display: 'grid', gap: 8 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
             {webResults.map((r, i) => (
-              <div key={i} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '8px 12px', borderRadius: 8, background: 'var(--surface-alt)', border: '1px solid var(--border)' }}>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontWeight: 600, fontSize: 13.5 }}>{r.title}</div>
+              <div
+                key={i}
+                className="web-result-row"
+                onClick={() => { setSmartInput(r.url); setWebResults([]); handleSmartExtract(r.url); }}
+              >
+                <div style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
+                  <div style={{ fontWeight: 600, fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.title}</div>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     <strong>{r.domain}</strong> · {r.snippet}
                   </div>
                 </div>
-                <button className="btn btn-primary btn-sm" onClick={() => { setSmartInput(r.url); setWebResults([]); handleSmartExtract(r.url); }}>
+                <button
+                  className="btn btn-primary btn-sm"
+                  style={{ flexShrink: 0 }}
+                  onClick={(e) => { e.stopPropagation(); setSmartInput(r.url); setWebResults([]); handleSmartExtract(r.url); }}
+                >
                   {t.pullFromSite}
                 </button>
               </div>
