@@ -6,6 +6,7 @@ const helmet = require('helmet');
 const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
+const { Pool } = require('pg');
 const { PrismaClient } = require('@prisma/client');
 
 const prisma = new PrismaClient();
@@ -20,9 +21,94 @@ app.use(helmet({
 }));
 app.use(compression());
 app.use(cors());
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '10mb' }));
 
-// Seed initial presets & sample 1C cache if empty
+let syncState = {
+  syncing: false,
+  lastSyncAt: null,
+  lastSyncCount: 0,
+  lastError: null
+};
+
+// Read-only sync from officemanager.products into local Catalog1CCache
+async function syncFromOfficemanager() {
+  const omUrl = process.env.OM_DATABASE_URL;
+  if (!omUrl) {
+    return { skipped: true, reason: 'OM_DATABASE_URL not set' };
+  }
+  if (syncState.syncing) {
+    return { skipped: true, reason: 'Sync already in progress' };
+  }
+
+  syncState.syncing = true;
+  syncState.lastError = null;
+  const pool = new Pool({ connectionString: omUrl, max: 2, connectionTimeoutMillis: 10000 });
+
+  try {
+    const { rows } = await pool.query(`
+      SELECT
+        product_id_1c,
+        product_name,
+        unit_of_measure,
+        vendor_code,
+        barcodes,
+        pdv,
+        assortiment_type
+      FROM public.products
+      WHERE product_id_1c IS NOT NULL
+        AND product_id_1c NOT LIKE 'ocr_%'
+        AND product_id_1c NOT LIKE 'UNMAPPED-%'
+      ORDER BY product_id_1c
+    `);
+
+    const mapped = rows.map(r => {
+      let barcodesArr = [];
+      if (Array.isArray(r.barcodes)) {
+        barcodesArr = r.barcodes.map(b => String(b).trim()).filter(Boolean);
+      } else if (typeof r.barcodes === 'string' && r.barcodes.startsWith('[')) {
+        try {
+          barcodesArr = JSON.parse(r.barcodes).map(b => String(b).trim()).filter(Boolean);
+        } catch (_) {}
+      }
+      return {
+        code1C: String(r.product_id_1c).trim(),
+        name: String(r.product_name || '').trim(),
+        article: r.vendor_code ? String(r.vendor_code).trim() : null,
+        barcode: barcodesArr[0] || null,
+        barcodesJson: barcodesArr.length ? JSON.stringify(barcodesArr) : null,
+        unit: r.unit_of_measure ? String(r.unit_of_measure).trim() : null,
+        assortimentType: r.assortiment_type ? String(r.assortiment_type).trim() : null,
+        vatRate: r.pdv ? String(r.pdv).trim() : null
+      };
+    });
+
+    // Replace cache atomically in chunks inside a transaction
+    await prisma.$transaction(async (tx) => {
+      await tx.catalog1CCache.deleteMany({});
+      const chunkSize = 1000;
+      for (let i = 0; i < mapped.length; i += chunkSize) {
+        await tx.catalog1CCache.createMany({
+          data: mapped.slice(i, i + chunkSize),
+          skipDuplicates: true
+        });
+      }
+    });
+
+    syncState.lastSyncAt = new Date().toISOString();
+    syncState.lastSyncCount = mapped.length;
+    console.log(`[OM SYNC] Synced ${mapped.length} real 1C products from officemanager`);
+    return { ok: true, count: mapped.length, lastSyncAt: syncState.lastSyncAt };
+  } catch (err) {
+    syncState.lastError = err.message;
+    console.error('[OM SYNC ERROR]:', err.message);
+    throw err;
+  } finally {
+    syncState.syncing = false;
+    await pool.end().catch(() => {});
+  }
+}
+
+// Seed initial presets & run initial OM sync
 async function seedDefaults() {
   try {
     const presetCount = await prisma.categoryPreset.count();
@@ -39,19 +125,121 @@ async function seedDefaults() {
       });
     }
 
-    const cacheCount = await prisma.catalog1CCache.count();
-    if (cacheCount === 0) {
-      await prisma.catalog1CCache.createMany({
-        data: [
-          { code1C: '00004182', name: 'Папір офісний SvetoCopy А4 80г/м2 (500 арк)', article: 'SC-A4-80', barcode: '4820001234567', unit: 'пач', category: 'Канцтовары / Бумага и бумажная продукция', uktzed: '4802 56 20 00' },
-          { code1C: '00005119', name: 'Рукавички нітрилові чорні L (100 шт/уп)', article: 'NIT-BLK-L', barcode: '5901234567890', unit: 'уп', category: 'Хозтовары / СИЗ и спецодежда', uktzed: '4015 19 00 00' },
-          { code1C: '00006204', name: 'Пакети для сміття 120л чорні (10 шт/рул)', article: 'TRASH-120-10', barcode: '4823012345678', unit: 'рул', category: 'Хозтовары / Бытовая химия и гигиена', uktzed: '3923 21 00 00' }
-        ]
-      });
+    if (process.env.OM_DATABASE_URL) {
+      syncFromOfficemanager().catch(() => {});
     }
   } catch (err) {
     console.error('[SEED ERROR]:', err.message);
   }
+}
+
+// Fast multi-factor search across full Catalog1CCache
+async function findCatalogMatches(query, { article = '', barcode = '', limit = 10 } = {}) {
+  const cleanQ = String(query || '').trim();
+  const cleanArt = String(article || '').trim();
+  const cleanBc = String(barcode || '').trim();
+
+  if (!cleanQ && !cleanArt && !cleanBc) return [];
+
+  const orConditions = [];
+  if (cleanBc) {
+    orConditions.push({ barcode: cleanBc });
+    orConditions.push({ barcodesJson: { contains: cleanBc } });
+  }
+  if (cleanArt) {
+    orConditions.push({ article: { contains: cleanArt, mode: 'insensitive' } });
+  }
+  if (cleanQ) {
+    if (/^\d{4,12}$/.test(cleanQ)) {
+      orConditions.push({ code1C: { contains: cleanQ } });
+      orConditions.push({ barcode: { contains: cleanQ } });
+      orConditions.push({ barcodesJson: { contains: cleanQ } });
+    }
+    orConditions.push({ article: { contains: cleanQ, mode: 'insensitive' } });
+    orConditions.push({ name: { contains: cleanQ, mode: 'insensitive' } });
+
+    const tokens = cleanQ
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .split(/\s+/)
+      .filter(t => t.length >= 2)
+      .slice(0, 6);
+
+    if (tokens.length >= 2) {
+      orConditions.push({
+        AND: tokens.slice(0, 3).map(t => ({ name: { contains: t, mode: 'insensitive' } }))
+      });
+    }
+    for (const t of tokens.slice(0, 4)) {
+      if (t.length >= 3) {
+        orConditions.push({ name: { contains: t, mode: 'insensitive' } });
+      }
+    }
+  }
+
+  if (orConditions.length === 0) return [];
+
+  const candidates = await prisma.catalog1CCache.findMany({
+    where: { OR: orConditions },
+    take: 150
+  });
+
+  const qTokens = cleanQ
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .split(/\s+/)
+    .filter(t => t.length >= 2);
+
+  const scored = candidates.map(item => {
+    let score = 0;
+    const reasons = [];
+    const nameLower = (item.name || '').toLowerCase();
+    const artLower = (item.article || '').toLowerCase();
+
+    if (cleanBc && (item.barcode === cleanBc || (item.barcodesJson && item.barcodesJson.includes(cleanBc)))) {
+      score += 100;
+      reasons.push('Штрихкод');
+    }
+    if (cleanQ && item.code1C === cleanQ) {
+      score += 100;
+      reasons.push('Код 1С');
+    }
+    if (cleanArt && artLower === cleanArt.toLowerCase()) {
+      score += 95;
+      reasons.push('Точный артикул');
+    } else if (cleanArt && artLower.includes(cleanArt.toLowerCase())) {
+      score += 65;
+      reasons.push('Артикул');
+    }
+    if (cleanQ && nameLower === cleanQ.toLowerCase()) {
+      score += 95;
+      reasons.push('Точное название');
+    } else if (cleanQ && nameLower.includes(cleanQ.toLowerCase())) {
+      score += 75;
+      reasons.push('Фраза в названии');
+    }
+
+    if (qTokens.length > 0) {
+      let matchedTokens = 0;
+      for (const t of qTokens) {
+        if (nameLower.includes(t) || artLower.includes(t)) matchedTokens++;
+      }
+      if (matchedTokens > 0) {
+        const ratio = matchedTokens / qTokens.length;
+        score += Math.round(ratio * 60);
+        if (!reasons.length) reasons.push(`Совпадение ${matchedTokens}/${qTokens.length} слов`);
+      }
+    }
+
+    return {
+      ...item,
+      matchScore: Math.min(100, score),
+      matchReason: reasons.join(' · ') || 'Похожий товар'
+    };
+  });
+
+  scored.sort((a, b) => b.matchScore - a.matchScore);
+  return scored.filter(s => s.matchScore >= 25).slice(0, limit);
 }
 
 // Health check
@@ -85,6 +273,46 @@ app.post('/api/sso/verify', (req, res) => {
   }
 });
 
+// 1C catalog stats & sync
+app.get('/api/1c/catalog/stats', async (req, res) => {
+  try {
+    const totalItems = await prisma.catalog1CCache.count();
+    res.json({
+      totalItems,
+      lastSyncAt: syncState.lastSyncAt,
+      syncing: syncState.syncing,
+      lastError: syncState.lastError
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/1c/catalog/search', async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim();
+    if (!q) return res.json([]);
+    const matches = await findCatalogMatches(q, {
+      barcode: /^\d{8,14}$/.test(q) ? q : '',
+      article: q.length <= 32 ? q : '',
+      limit: 15
+    });
+    res.json(matches);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/1c/sync-from-om', async (req, res) => {
+  try {
+    const result = await syncFromOfficemanager();
+    const totalItems = await prisma.catalog1CCache.count();
+    res.json({ ...result, totalItems });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Smart extraction endpoint (URL, text, invoice line, barcode)
 app.post('/api/products/smart-extract', async (req, res) => {
   try {
@@ -102,15 +330,12 @@ app.post('/api/products/smart-extract', async (req, res) => {
       detectedType = 'barcode';
     }
 
-    // Extract price if present (e.g. "185 грн", "185.50 uah")
     const priceMatch = raw.match(/(\d+(?:[.,]\d{1,2})?)\s*(?:грн|uah|₴)/i);
     const priceIn = priceMatch ? parseFloat(priceMatch[1].replace(',', '.')) : null;
 
-    // Extract pack quantity (e.g. "500 арк", "100 шт", "10 шт/уп")
     const packMatch = raw.match(/(\d+)\s*(?:арк|лист|шт|л|мл|кг|г)(?:\s*\/\s*(?:уп|пач|кор|рул))?/i);
     const packQty = packMatch ? parseFloat(packMatch[1]) : 1;
 
-    // Extract unit
     let unit = 'шт';
     if (/\b(пач|пачка|пачек)\b/i.test(raw)) unit = 'пач';
     else if (/\b(уп|упаковка|упаковок)\b/i.test(raw)) unit = 'уп';
@@ -119,15 +344,12 @@ app.post('/api/products/smart-extract', async (req, res) => {
     else if (/\b(л|литр|літр)\b/i.test(raw)) unit = 'л';
     else if (/\b(кг)\b/i.test(raw)) unit = 'кг';
 
-    // Extract article if looks like SKU (e.g. SC-A4-80, ART-123)
     const artMatch = raw.match(/\b([A-ZА-Я0-9]{2,}-[A-Z0-9-]{2,})\b/);
     const article = artMatch ? artMatch[1] : '';
 
-    // Extract brand (known or capitalized Latin word)
-    const brandMatch = raw.match(/\b(SvetoCopy|Xerox|Zoom|HP|Canon|Samsung|Logitech|Mercator|Nitrylex|Optimum|Kleenex|Tork|BuroMax|Axent|Economix)\b/i);
+    const brandMatch = raw.match(/\b(SvetoCopy|Xerox|Zoom|HP|Canon|Samsung|Logitech|Mercator|Nitrylex|Optimum|Kleenex|Tork|BuroMax|Axent|Economix|Norma|Monarch)\b/i);
     const brand = brandMatch ? brandMatch[1] : '';
 
-    // Clean name
     let cleanName = raw
       .replace(/https?:\/\/\S+/g, '')
       .replace(/(\d+(?:[.,]\d{1,2})?)\s*(?:грн|uah|₴)/gi, '')
@@ -146,7 +368,6 @@ app.post('/api/products/smart-extract', async (req, res) => {
       cleanName = `Товар по штрихкоду ${raw}`;
     }
 
-    // Match CategoryPreset
     const presets = await prisma.categoryPreset.findMany();
     let matchedPreset = null;
     for (const p of presets) {
@@ -157,21 +378,16 @@ app.post('/api/products/smart-extract', async (req, res) => {
       }
     }
 
-    // Check 1C Cache for duplicates
-    const cacheItems = await prisma.catalog1CCache.findMany();
-    let duplicate = null;
-    for (const item of cacheItems) {
-      if (
-        (detectedType === 'barcode' && item.barcode === raw) ||
-        (article && item.article && item.article.toLowerCase() === article.toLowerCase()) ||
-        (cleanName.length > 5 && item.name.toLowerCase().includes(cleanName.toLowerCase().slice(0, 12)))
-      ) {
-        duplicate = item;
-        break;
-      }
-    }
+    // Search full 1C cache for duplicates
+    const barcode = detectedType === 'barcode' ? raw : '';
+    const duplicateMatches = await findCatalogMatches(cleanName, {
+      article,
+      barcode,
+      limit: 8
+    });
+    const duplicate = duplicateMatches[0] || null;
 
-    const finalUnit = unit !== 'шт' ? unit : (matchedPreset?.defaultUnit || 'шт');
+    const finalUnit = unit !== 'шт' ? unit : (duplicate?.unit || matchedPreset?.defaultUnit || 'шт');
     const formattedName = cleanName.charAt(0).toUpperCase() + cleanName.slice(1);
     const fullName1C = [formattedName, brand && !formattedName.toLowerCase().includes(brand.toLowerCase()) ? brand : '', packQty > 1 ? `(${packQty} ${finalUnit})` : '']
       .filter(Boolean)
@@ -184,16 +400,17 @@ app.post('/api/products/smart-extract', async (req, res) => {
       fullName1C,
       brand,
       article,
-      barcode: detectedType === 'barcode' ? raw : '',
+      barcode,
       unit: finalUnit,
       packQty,
       priceIn,
-      vatRate: matchedPreset?.vatRate || '20%',
+      vatRate: duplicate?.vatRate || matchedPreset?.vatRate || '20%',
       category1C: matchedPreset?.category1C || '',
       nomenclatureType: matchedPreset?.nomenclatureType || 'Товар',
-      uktzed: matchedPreset?.uktzed || '',
+      uktzed: duplicate?.uktzed || matchedPreset?.uktzed || '',
       dk021: matchedPreset?.dk021 || '',
       duplicateMatch: duplicate,
+      duplicateMatches,
       confidence: {
         name: formattedName ? 'high' : 'low',
         category1C: matchedPreset ? 'high' : 'review',
@@ -348,4 +565,10 @@ if (fs.existsSync(publicDir)) {
 app.listen(PORT, async () => {
   console.log(`om24-nomenclature listening on port ${PORT}`);
   await seedDefaults();
+  // Sync from officemanager every 60 minutes
+  if (process.env.OM_DATABASE_URL) {
+    setInterval(() => {
+      syncFromOfficemanager().catch(() => {});
+    }, 60 * 60 * 1000);
+  }
 });

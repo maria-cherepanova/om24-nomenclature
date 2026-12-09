@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import {
   Sparkles, PackagePlus, Search, AlertTriangle, CheckCircle2,
-  Download, Trash2, Send, Sun, Moon, ChevronDown, ChevronUp, FileSpreadsheet
+  Trash2, Send, Sun, Moon, ChevronDown, ChevronUp, FileSpreadsheet,
+  RefreshCw, Database, Copy
 } from 'lucide-react';
 
 const EMPTY_FORM = {
@@ -23,14 +24,15 @@ const EMPTY_FORM = {
   weightKg: '',
   description: '',
   duplicateMatch: null,
+  duplicateMatches: [],
   confidence: {}
 };
 
 const EXAMPLES = [
   'Папір А4 SvetoCopy 80г/м2 500 арк пач 185 грн',
-  'Рукавички нітрилові чорні L 100 шт/уп Mercator',
-  'https://rozetka.com.ua/ua/logitech-mx-master-3s-graphite/p352148902/',
-  '4820001234567'
+  'Клей-карандаш E41203',
+  'Кофе растворимый Monarch 90г',
+  '4044572412034'
 ];
 
 export default function App() {
@@ -45,6 +47,12 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [saving, setSaving] = useState(false);
   const [user, setUser] = useState(null);
+
+  // 1C catalog stats & live duplicate matches
+  const [catalogStats, setCatalogStats] = useState({ totalItems: 0, lastSyncAt: null, syncing: false });
+  const [liveMatches, setLiveMatches] = useState([]);
+  const [searchingCatalog, setSearchingCatalog] = useState(false);
+  const [dismissedDuplicates, setDismissedDuplicates] = useState(false);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -64,18 +72,63 @@ export default function App() {
         .catch(() => {});
     }
     loadProducts();
+    loadCatalogStats();
     fetch('/api/presets').then(r => r.json()).then(setPresets).catch(() => {});
   }, []);
+
+  // Debounced live search in 1C catalog as user types
+  useEffect(() => {
+    const q = smartInput.trim();
+    if (q.length < 2) {
+      setLiveMatches([]);
+      return;
+    }
+    const timer = setTimeout(async () => {
+      setSearchingCatalog(true);
+      try {
+        const res = await fetch(`/api/1c/catalog/search?q=${encodeURIComponent(q)}`);
+        if (res.ok) {
+          const data = await res.json();
+          setLiveMatches(data);
+          setDismissedDuplicates(false);
+        }
+      } finally {
+        setSearchingCatalog(false);
+      }
+    }, 280);
+    return () => clearTimeout(timer);
+  }, [smartInput]);
 
   const loadProducts = async () => {
     const res = await fetch('/api/products');
     if (res.ok) setProducts(await res.json());
   };
 
+  const loadCatalogStats = async () => {
+    try {
+      const res = await fetch('/api/1c/catalog/stats');
+      if (res.ok) setCatalogStats(await res.json());
+    } catch (_) {}
+  };
+
+  const handleSyncCatalog = async () => {
+    setCatalogStats(s => ({ ...s, syncing: true }));
+    try {
+      const res = await fetch('/api/1c/sync-from-om', { method: 'POST' });
+      if (res.ok) {
+        const data = await res.json();
+        setCatalogStats({ totalItems: data.totalItems, lastSyncAt: data.lastSyncAt, syncing: false });
+      }
+    } finally {
+      loadCatalogStats();
+    }
+  };
+
   const handleSmartExtract = async (customInput) => {
     const val = (customInput ?? smartInput).trim();
     if (!val) return;
     setExtracting(true);
+    setDismissedDuplicates(false);
     try {
       const res = await fetch('/api/products/smart-extract', {
         method: 'POST',
@@ -90,10 +143,27 @@ export default function App() {
           priceIn: data.priceIn ?? '',
           weightKg: data.weightKg ?? ''
         });
+        if (data.duplicateMatches) {
+          setLiveMatches(data.duplicateMatches);
+        }
       }
     } finally {
       setExtracting(false);
     }
+  };
+
+  const useCatalogItemAsTemplate = (item) => {
+    setForm(f => ({
+      ...f,
+      name: item.name || f.name,
+      fullName1C: item.name || f.fullName1C,
+      article: item.article || f.article,
+      barcode: item.barcode || f.barcode,
+      unit: item.unit || f.unit,
+      vatRate: item.vatRate || f.vatRate,
+      uktzed: item.uktzed || f.uktzed,
+      duplicateMatch: item
+    }));
   };
 
   const handleSave = async (targetStatus = 'draft') => {
@@ -115,6 +185,7 @@ export default function App() {
       if (res.ok) {
         setForm(EMPTY_FORM);
         setSmartInput('');
+        setLiveMatches([]);
         await loadProducts();
       }
     } finally {
@@ -179,35 +250,49 @@ export default function App() {
     return <span className="badge badge-neutral">Черновик</span>;
   };
 
+  const activeMatches = !dismissedDuplicates
+    ? (liveMatches.length > 0 ? liveMatches : form.duplicateMatches || [])
+    : [];
+
   return (
     <div className="app-shell">
       <header className="topbar">
         <div className="brand">
           <div className="brand-icon"><PackagePlus size={22} /></div>
           <div>
-            <h1>Мастер номенклатуры 1С</h1>
-            <p>Быстрое создание карточек товара из ссылок, счетов, прайсов и текста</p>
+            <h1>Создание товаров (1С)</h1>
+            <p>Проверка дублей по всей базе 1С и быстрое оформление новых карточек</p>
           </div>
         </div>
         <div className="topbar-actions">
+          <span className="badge badge-neutral" style={{ padding: '5px 10px', fontSize: 12 }}>
+            <Database size={13} />
+            База 1С: <strong>{catalogStats.totalItems.toLocaleString('ru-RU')}</strong> товаров
+          </span>
+          <button className="btn btn-sm" onClick={handleSyncCatalog} disabled={catalogStats.syncing} title="Синхронизировать справочник 1С из Канбана закупок">
+            <RefreshCw size={14} className={catalogStats.syncing ? 'spin' : ''} />
+            {catalogStats.syncing ? 'Синхронизация...' : 'Обновить базу 1С'}
+          </button>
           {user && <span className="badge badge-neutral">{user.name || user.email}</span>}
           <button className="btn btn-sm" onClick={() => setTheme(t => t === 'light' ? 'dark' : 'light')}>
             {theme === 'light' ? <Moon size={15} /> : <Sun size={15} />}
-            {theme === 'light' ? 'Тёмная' : 'Светлая'}
           </button>
         </div>
       </header>
 
       {/* Smart Input */}
       <section className="card smart-box">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 15 }}>
-          <Sparkles size={18} color="var(--primary)" />
-          Вставьте ссылку, строку из счёта/прайса, артикул или штрихкод
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 15 }}>
+            <Sparkles size={18} color="var(--primary)" />
+            Введите название, артикул, штрихкод или вставьте ссылку
+          </div>
+          {searchingCatalog && <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Ищу в базе 1С...</span>}
         </div>
         <div className="smart-input-row">
           <input
             className="input smart-input"
-            placeholder="Например: Папір А4 SvetoCopy 80г/м2 500 арк пач 185 грн  или  https://..."
+            placeholder="Начните ввод для мгновенной проверки по 11 400+ товарам 1С или нажмите «Распознать»..."
             value={smartInput}
             onChange={e => setSmartInput(e.target.value)}
             onKeyDown={e => e.key === 'Enter' && handleSmartExtract()}
@@ -231,19 +316,68 @@ export default function App() {
         </div>
       </section>
 
-      {/* Duplicate Warning */}
-      {form.duplicateMatch && (
-        <div className="alert-dup">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <AlertTriangle size={20} color="var(--warning)" />
-            <div>
-              <strong>Возможный дубль в 1С!</strong> Код <code>{form.duplicateMatch.code1C}</code> — {form.duplicateMatch.name}
+      {/* Duplicate Matches Panel */}
+      {activeMatches.length > 0 && (
+        <section className="card" style={{ border: '1.5px solid var(--warning)', background: 'var(--warning-soft)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <AlertTriangle size={20} color="var(--warning)" />
+              <div>
+                <strong style={{ fontSize: 14.5 }}>
+                  Найдено в вашей базе 1С: {activeMatches.length} {activeMatches.length === 1 ? 'совпадение' : 'совпадения(ий)'}
+                </strong>
+                <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                  Проверьте список ниже — возможно, этот товар уже заведён в 1С и создавать новый не нужно
+                </div>
+              </div>
             </div>
+            <button className="btn btn-sm" onClick={() => setDismissedDuplicates(true)}>
+              Это другой товар, создаю новый
+            </button>
           </div>
-          <button className="btn btn-sm" onClick={() => setForm(f => ({ ...f, duplicateMatch: null }))}>
-            Всё равно создать новый
-          </button>
-        </div>
+
+          <div className="table-wrap" style={{ background: 'var(--surface)', borderRadius: 8, border: '1px solid var(--border)' }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Код 1С</th>
+                  <th>Наименование в 1С</th>
+                  <th>Артикул</th>
+                  <th>Штрихкод</th>
+                  <th>НДС / Тип</th>
+                  <th>Совпадение</th>
+                  <th style={{ textAlign: 'right' }}>Действие</th>
+                </tr>
+              </thead>
+              <tbody>
+                {activeMatches.map(item => (
+                  <tr key={item.code1C}>
+                    <td>
+                      <code style={{ fontWeight: 700, fontSize: 13 }}>{item.code1C}</code>
+                    </td>
+                    <td style={{ fontWeight: 600 }}>{item.name}</td>
+                    <td>{item.article || '—'}</td>
+                    <td><code>{item.barcode || '—'}</code></td>
+                    <td style={{ fontSize: 12 }}>
+                      {[item.vatRate, item.assortimentType].filter(Boolean).join(' · ') || '—'}
+                    </td>
+                    <td>
+                      <span className={`badge ${item.matchScore >= 90 ? 'badge-low' : 'badge-review'}`}>
+                        {item.matchReason} ({item.matchScore}%)
+                      </span>
+                    </td>
+                    <td style={{ textAlign: 'right' }}>
+                      <button className="btn btn-sm" onClick={() => useCatalogItemAsTemplate(item)} title="Скопировать поля в карточку как шаблон">
+                        <Copy size={13} />
+                        Взять за основу
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
       )}
 
       {/* Product Card Builder */}

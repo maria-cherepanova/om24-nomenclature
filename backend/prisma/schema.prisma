@@ -8,35 +8,35 @@ generator client {
 }
 
 model ProductDraft {
-  id              Int      @id @default(autoincrement())
-  sourceType      String   @default("text") // url | text | barcode | file
-  sourceInput     String?
-  name            String
-  fullName1C      String?
-  brand           String?
-  article         String?
-  barcode         String?
-  unit            String   @default("шт")
-  packQty         Float    @default(1)
-  packUnit        String?
-  priceIn         Float?
-  vatRate         String   @default("20%")
-  category1C      String?
-  nomenclatureType String  @default("Товар")
-  uktzed          String?
-  dk021           String?
-  weightKg        Float?
-  imageUrl        String?
-  description     String?
-  status          String   @default("draft") // draft | review | ready_for_1c | synced_1c
-  code1C          String?
-  duplicateCode1C String?
-  duplicateName1C String?
-  confidenceJson  String?
-  createdByEmail  String?
-  createdByName   String?
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
+  id               Int      @id @default(autoincrement())
+  sourceType       String   @default("text") // url | text | barcode | file
+  sourceInput      String?
+  name             String
+  fullName1C       String?
+  brand            String?
+  article          String?
+  barcode          String?
+  unit             String   @default("шт")
+  packQty          Float    @default(1)
+  packUnit         String?
+  priceIn          Float?
+  vatRate          String   @default("20%")
+  category1C       String?
+  nomenclatureType String   @default("Товар")
+  uktzed           String?
+  dk021            String?
+  weightKg         Float?
+  imageUrl         String?
+  description      String?
+  status           String   @default("draft") // draft | review | ready_for_1c | synced_1c
+  code1C           String?
+  duplicateCode1C  String?
+  duplicateName1C  String?
+  confidenceJson   String?
+  createdByEmail   String?
+  createdByName    String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
 
   @@index([status])
   @@index([article])
@@ -55,13 +55,19 @@ model CategoryPreset {
 }
 
 model Catalog1CCache {
-  id        Int      @id @default(autoincrement())
-  code1C    String   @unique
-  name      String
-  article   String?
-  barcode   String?
-  unit      String?
-  category  String?
-  uktzed    String?
-  updatedAt DateTime @updatedAt
+  id              Int      @id @default(autoincrement())
+  code1C          String   @unique
+  name            String
+  article         String?
+  barcode         String?
+  barcodesJson    String?
+  unit            String?
+  category        String?
+  assortimentType String?
+  vatRate         String?
+  uktzed          String?
+  updatedAt       DateTime @updatedAt
+
+  @@index([article])
+  @@index([barcode])
 }
