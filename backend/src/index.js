@@ -447,6 +447,8 @@ app.post('/api/products/smart-extract', async (req, res) => {
       imageUrl: parsed.imageUrl || '',
       description: parsed.description || '',
       scrapeStatus: parsed.scrapeStatus || null,
+      aiEnriched: !!parsed.aiEnriched,
+      packUnit: parsed.packUnit || '',
       attributes: parsed.attributes || [],
       duplicateMatch: duplicate,
       duplicateMatches,
@@ -487,7 +489,7 @@ app.post('/api/products/parse-batch', upload.single('file'), async (req, res) =>
       } else if (ext === '.pdf') {
         parsedItems = await parsePdfBuffer(req.file.buffer, presets);
       } else if (['.png', '.jpg', '.jpeg', '.webp'].includes(ext)) {
-        const ocr = await parseImageBuffer(req.file.buffer, presets);
+        const ocr = await parseImageBuffer(req.file.buffer, presets, req.file.mimetype);
         parsedItems = ocr.items;
       } else {
         return res.status(400).json({ error: `Неподдерживаемый формат файла: ${ext}. Разрешены .xlsx, .xls, .csv, .pdf, .png, .jpg, .webp` });

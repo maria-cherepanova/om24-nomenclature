@@ -233,17 +233,23 @@ async function enrichWithLLM(rawInput, parsed, presets = []) {
   if (!geminiKey && !openaiKey) return parsed;
 
   const categories = presets.map(p => p.category1C).join('; ');
-  const prompt = `Ты ассистент по номенклатуре 1С (Украина). Извлеки/дополни поля товара из ввода: "${rawInput}".
+  const prompt = `Ты ассистент по номенклатуре 1С (Украина). Извлеки и аккуратно заполни поля товара из ввода: "${rawInput}".
+Уже распознано: ${JSON.stringify({ name: parsed.name, brand: parsed.brand, article: parsed.article, barcode: parsed.barcode, unit: parsed.unit, packQty: parsed.packQty, priceIn: parsed.priceIn })}.
 Доступные группы 1С: [${categories}].
-Верни строго JSON без markdown: {"name":"","fullName1C":"","brand":"","article":"","barcode":"","unit":"шт|пач|уп|рул|кор|л|кг","packQty":1,"category1C":"","uktzed":"","dk021":"","weightKg":null}.`;
+Подбери наиболее подходящую группу из списка, реальный код УКТ ЗЕД (10 цифр с пробелами, например "4802 56 20 00") и код ДК 021:2015, а также стандартизированное название для 1С ("fullName1C") без рекламного мусора.
+Верни строго JSON без markdown: {"name":"","fullName1C":"","brand":"","article":"","barcode":"","unit":"шт|пач|уп|рул|кор|л|кг","packQty":1,"packUnit":"","category1C":"","uktzed":"","dk021":"","weightKg":null}.`;
 
   try {
     let jsonText = '';
     if (geminiKey) {
-      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${geminiKey}`, {
+      const model = process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite-preview';
+      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { temperature: 0.1, responseMimeType: 'application/json' }
+        })
       });
       if (resp.ok) {
         const d = await resp.json();
@@ -272,6 +278,7 @@ async function enrichWithLLM(rawInput, parsed, presets = []) {
         barcode: ai.barcode || parsed.barcode,
         unit: ai.unit || parsed.unit,
         packQty: ai.packQty || parsed.packQty,
+        packUnit: ai.packUnit || parsed.packUnit || '',
         category1C: ai.category1C || parsed.category1C,
         uktzed: ai.uktzed || parsed.uktzed,
         dk021: ai.dk021 || parsed.dk021,
@@ -443,7 +450,43 @@ async function searchWebForProduct(query) {
   }
 }
 
-async function parseImageBuffer(buffer, presets = []) {
+async function parseImageBuffer(buffer, presets = [], mimeType = 'image/jpeg') {
+  const geminiKey = process.env.GEMINI_API_KEY;
+  if (geminiKey) {
+    try {
+      const model = process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite-preview';
+      const categories = presets.map(p => p.category1C).join('; ');
+      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{
+            parts: [
+              { inlineData: { mimeType, data: buffer.toString('base64') } },
+              { text: `Извлеки все товары с фото/этикетки/накладной для 1С. Доступные группы: [${categories}]. Верни строго JSON-массив: [{"name":"","fullName1C":"","brand":"","article":"","barcode":"","unit":"шт|пач|уп|рул|кор|л|кг","packQty":1,"priceIn":null,"category1C":"","uktzed":"","dk021":""}].` }
+            ]
+          }],
+          generationConfig: { temperature: 0.1, responseMimeType: 'application/json' }
+        })
+      });
+      if (resp.ok) {
+        const d = await resp.json();
+        const txt = (d.candidates?.[0]?.content?.parts?.[0]?.text || '').replace(/```json|```/g, '').trim();
+        const arr = JSON.parse(txt);
+        if (Array.isArray(arr) && arr.length > 0) {
+          return {
+            rawText: 'Gemini Vision',
+            items: arr.map(it => ({
+              ...extractFromLine(it.name || '', presets),
+              ...it,
+              aiEnriched: true
+            }))
+          };
+        }
+      }
+    } catch (_) {}
+  }
+
   const { data: { text } } = await Tesseract.recognize(buffer, 'ukr+rus+eng');
   const lines = String(text || '')
     .split(/\r?\n/)
