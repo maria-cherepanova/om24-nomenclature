@@ -447,19 +447,188 @@ app.get('/api/products', async (req, res) => {
   }
 });
 
-// Create product draft
+// Normalize product title for strict duplicate comparison
+function normalizeTitle(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Strict programmatic duplicate check across 1C catalog AND existing drafts
+async function checkStrictDuplicates({ name, fullName1C, article, barcode, excludeDraftId = null }) {
+  const conflicts = [];
+  const cleanBc = String(barcode || '').trim();
+  const cleanArt = String(article || '').trim();
+  const normName = normalizeTitle(name);
+  const normFull = normalizeTitle(fullName1C);
+
+  // 1. Strict Barcode check
+  if (cleanBc.length >= 4) {
+    const bcIn1C = await prisma.catalog1CCache.findFirst({
+      where: {
+        OR: [
+          { barcode: cleanBc },
+          { barcodesJson: { contains: `"${cleanBc}"` } }
+        ]
+      }
+    });
+    if (bcIn1C) {
+      conflicts.push({
+        field: 'barcode',
+        source: '1c',
+        code1C: bcIn1C.code1C,
+        name: bcIn1C.name,
+        article: bcIn1C.article,
+        barcode: cleanBc,
+        message: `Штрихкод ${cleanBc} уже существует в 1С (${bcIn1C.code1C} — ${bcIn1C.name})`
+      });
+    }
+
+    const bcInDrafts = await prisma.productDraft.findFirst({
+      where: {
+        barcode: cleanBc,
+        ...(excludeDraftId ? { id: { not: excludeDraftId } } : {})
+      }
+    });
+    if (bcInDrafts) {
+      conflicts.push({
+        field: 'barcode',
+        source: 'draft',
+        draftId: bcInDrafts.id,
+        name: bcInDrafts.name,
+        article: bcInDrafts.article,
+        barcode: cleanBc,
+        message: `Штрихкод ${cleanBc} уже есть в очереди карточек (#${bcInDrafts.id} — ${bcInDrafts.name})`
+      });
+    }
+  }
+
+  // 2. Strict Article (SKU) check
+  if (cleanArt.length >= 3) {
+    const artIn1C = await prisma.catalog1CCache.findFirst({
+      where: { article: { equals: cleanArt, mode: 'insensitive' } }
+    });
+    if (artIn1C) {
+      conflicts.push({
+        field: 'article',
+        source: '1c',
+        code1C: artIn1C.code1C,
+        name: artIn1C.name,
+        article: artIn1C.article,
+        barcode: artIn1C.barcode,
+        message: `Артикул "${cleanArt}" уже существует в 1С (${artIn1C.code1C} — ${artIn1C.name})`
+      });
+    }
+
+    const artInDrafts = await prisma.productDraft.findFirst({
+      where: {
+        article: { equals: cleanArt, mode: 'insensitive' },
+        ...(excludeDraftId ? { id: { not: excludeDraftId } } : {})
+      }
+    });
+    if (artInDrafts) {
+      conflicts.push({
+        field: 'article',
+        source: 'draft',
+        draftId: artInDrafts.id,
+        name: artInDrafts.name,
+        article: artInDrafts.article,
+        barcode: artInDrafts.barcode,
+        message: `Артикул "${cleanArt}" уже есть в очереди карточек (#${artInDrafts.id} — ${artInDrafts.name})`
+      });
+    }
+  }
+
+  // 3. Strict Normalized Name check
+  if (normName.length >= 3) {
+    const tokens = normName.split(' ').filter(t => t.length >= 2).slice(0, 4);
+    if (tokens.length > 0) {
+      const nameCandidates1C = await prisma.catalog1CCache.findMany({
+        where: { AND: tokens.map(t => ({ name: { contains: t, mode: 'insensitive' } })) },
+        take: 30
+      });
+      const exact1C = nameCandidates1C.find(c => {
+        const cn = normalizeTitle(c.name);
+        return cn === normName || (normFull && cn === normFull);
+      });
+      if (exact1C) {
+        conflicts.push({
+          field: 'name',
+          source: '1c',
+          code1C: exact1C.code1C,
+          name: exact1C.name,
+          article: exact1C.article,
+          barcode: exact1C.barcode,
+          message: `Товар с таким названием уже есть в 1С (${exact1C.code1C} — ${exact1C.name})`
+        });
+      }
+
+      const nameCandidatesDrafts = await prisma.productDraft.findMany({
+        where: {
+          AND: tokens.map(t => ({ name: { contains: t, mode: 'insensitive' } })),
+          ...(excludeDraftId ? { id: { not: excludeDraftId } } : {})
+        },
+        take: 20
+      });
+      const exactDraft = nameCandidatesDrafts.find(d => {
+        const dn = normalizeTitle(d.name);
+        return dn === normName || (normFull && dn === normFull);
+      });
+      if (exactDraft) {
+        conflicts.push({
+          field: 'name',
+          source: 'draft',
+          draftId: exactDraft.id,
+          name: exactDraft.name,
+          article: exactDraft.article,
+          barcode: exactDraft.barcode,
+          message: `Товар с таким названием уже есть в очереди (#${exactDraft.id} — ${exactDraft.name})`
+        });
+      }
+    }
+  }
+
+  return conflicts;
+}
+
+// Check duplicates endpoint (live form validation)
+app.post('/api/products/check-duplicates', async (req, res) => {
+  try {
+    const conflicts = await checkStrictDuplicates(req.body || {});
+    res.json({ hasConflicts: conflicts.length > 0, conflicts });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Create product draft (with strict duplicate blocking)
 app.post('/api/products', async (req, res) => {
   try {
     const data = req.body;
+    const conflicts = await checkStrictDuplicates({
+      name: data.name,
+      fullName1C: data.fullName1C,
+      article: data.article,
+      barcode: data.barcode
+    });
+    if (conflicts.length > 0) {
+      return res.status(409).json({
+        error: conflicts[0].message,
+        conflicts
+      });
+    }
+
     const item = await prisma.productDraft.create({
       data: {
         sourceType: data.sourceType || 'text',
         sourceInput: data.sourceInput || null,
-        name: data.name,
-        fullName1C: data.fullName1C || data.name,
-        brand: data.brand || null,
-        article: data.article || null,
-        barcode: data.barcode || null,
+        name: String(data.name || '').trim(),
+        fullName1C: String(data.fullName1C || data.name || '').trim(),
+        brand: data.brand ? String(data.brand).trim() : null,
+        article: data.article ? String(data.article).trim() : null,
+        barcode: data.barcode ? String(data.barcode).trim() : null,
         unit: data.unit || 'шт',
         packQty: data.packQty ? parseFloat(data.packQty) : 1,
         packUnit: data.packUnit || null,
@@ -486,11 +655,30 @@ app.post('/api/products', async (req, res) => {
   }
 });
 
-// Update product draft
+// Update product draft (with strict duplicate blocking when key fields change)
 app.patch('/api/products/:id', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
     const data = req.body;
+    if (data.name !== undefined || data.article !== undefined || data.barcode !== undefined) {
+      const existing = await prisma.productDraft.findUnique({ where: { id } });
+      if (existing) {
+        const conflicts = await checkStrictDuplicates({
+          name: data.name ?? existing.name,
+          fullName1C: data.fullName1C ?? existing.fullName1C,
+          article: data.article !== undefined ? data.article : existing.article,
+          barcode: data.barcode !== undefined ? data.barcode : existing.barcode,
+          excludeDraftId: id
+        });
+        if (conflicts.length > 0) {
+          return res.status(409).json({
+            error: conflicts[0].message,
+            conflicts
+          });
+        }
+      }
+    }
+
     const item = await prisma.productDraft.update({
       where: { id },
       data: {

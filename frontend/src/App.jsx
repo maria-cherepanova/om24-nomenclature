@@ -74,7 +74,8 @@ const TRANSLATIONS = {
     emptyTable: 'Пока нет карточек. Вставьте ссылку или текст товара выше, чтобы создать первую.',
     confAuto: 'Авто',
     confReview: 'Проверь',
-    confLow: 'Уточнить'
+    confLow: 'Уточнить',
+    blockTitle: 'Создание заблокировано — найден дубль:'
   },
   ua: {
     title: 'Створення товарів (1С)',
@@ -144,7 +145,8 @@ const TRANSLATIONS = {
     emptyTable: 'Поки що немає карток. Вставте посилання або текст товару вище, щоб створити першу.',
     confAuto: 'Авто',
     confReview: 'Перевір',
-    confLow: 'Уточнити'
+    confLow: 'Уточнити',
+    blockTitle: 'Створення заблоковано — знайдено дубль:'
   }
 };
 
@@ -205,6 +207,7 @@ export default function App() {
   const [liveMatches, setLiveMatches] = useState([]);
   const [searchingCatalog, setSearchingCatalog] = useState(false);
   const [dismissedDuplicates, setDismissedDuplicates] = useState(false);
+  const [strictConflicts, setStrictConflicts] = useState([]);
 
   const t = TRANSLATIONS[language] || TRANSLATIONS.ru;
 
@@ -266,6 +269,33 @@ export default function App() {
     }, 280);
     return () => clearTimeout(timer);
   }, [smartInput]);
+
+  // Live strict duplicate validation on form fields (barcode, SKU, normalized name)
+  useEffect(() => {
+    if (!form.name?.trim() && !form.article?.trim() && !form.barcode?.trim()) {
+      setStrictConflicts([]);
+      return;
+    }
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch('/api/products/check-duplicates', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: form.name,
+            fullName1C: form.fullName1C,
+            article: form.article,
+            barcode: form.barcode
+          })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setStrictConflicts(data.conflicts || []);
+        }
+      } catch (_) {}
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [form.name, form.fullName1C, form.article, form.barcode]);
 
   const loadProducts = async () => {
     const res = await fetch('/api/products');
@@ -354,7 +384,11 @@ export default function App() {
         setForm(EMPTY_FORM);
         setSmartInput('');
         setLiveMatches([]);
+        setStrictConflicts([]);
         await loadProducts();
+      } else if (res.status === 409) {
+        const errData = await res.json().catch(() => ({}));
+        setStrictConflicts(errData.conflicts || [{ message: errData.error || 'Дубль товара' }]);
       }
     } finally {
       setSaving(false);
@@ -441,7 +475,6 @@ export default function App() {
             <RefreshCw size={14} className={catalogStats.syncing ? 'spin' : ''} />
             {catalogStats.syncing ? t.syncingBtn : t.syncBtn}
           </button>
-          {user && <span className="badge badge-neutral">{user.name || user.email}</span>}
         </div>
       </header>
 
@@ -660,11 +693,22 @@ export default function App() {
             </div>
           )}
 
+          {strictConflicts.length > 0 && (
+            <div style={{ marginTop: 14, padding: '10px 12px', borderRadius: 8, background: 'var(--danger-soft)', border: '1px solid var(--danger)', color: 'var(--danger)', fontSize: 13 }}>
+              <div style={{ fontWeight: 700, marginBottom: 4 }}>{t.blockTitle}</div>
+              <ul style={{ margin: 0, paddingLeft: 18 }}>
+                {strictConflicts.map((c, idx) => (
+                  <li key={idx}>{c.message}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           <div style={{ display: 'flex', gap: 10, marginTop: 18 }}>
-            <button className="btn" style={{ flex: 1 }} onClick={() => handleSave('draft')} disabled={saving || !form.name}>
+            <button className="btn" style={{ flex: 1 }} onClick={() => handleSave('draft')} disabled={saving || !form.name || strictConflicts.length > 0}>
               {t.saveDraft}
             </button>
-            <button className="btn btn-success" style={{ flex: 1 }} onClick={() => handleSave('ready_for_1c')} disabled={saving || !form.name}>
+            <button className="btn btn-success" style={{ flex: 1 }} onClick={() => handleSave('ready_for_1c')} disabled={saving || !form.name || strictConflicts.length > 0}>
               <Send size={15} />
               {t.sendTo1C}
             </button>
