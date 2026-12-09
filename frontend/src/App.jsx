@@ -1,8 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Sparkles, PackagePlus, Search, AlertTriangle, CheckCircle2,
   Trash2, Send, ChevronDown, ChevronUp, FileSpreadsheet,
-  RefreshCw, Database, Copy
+  RefreshCw, Database, Copy, Upload, X
 } from 'lucide-react';
 
 const TRANSLATIONS = {
@@ -75,7 +75,17 @@ const TRANSLATIONS = {
     confAuto: 'Авто',
     confReview: 'Проверь',
     confLow: 'Уточнить',
-    blockTitle: 'Создание заблокировано — найден дубль:'
+    blockTitle: 'Создание заблокировано — найден дубль:',
+    uploadBtn: 'Загрузить счёт / прайс',
+    uploadingBtn: 'Разбор файла...',
+    batchTitle: 'Пакетный разбор счёта / прайса',
+    batchSummary: 'Всего позиций:',
+    batchNew: 'Новых:',
+    batchDup: 'Дублей (заблокированы):',
+    batchCreateBtn: 'Создать выбранные',
+    batchClose: 'Закрыть',
+    batchBadgeNew: 'Новый',
+    batchBadgeDup: 'Дубль'
   },
   ua: {
     title: 'Створення товарів (1С)',
@@ -146,7 +156,17 @@ const TRANSLATIONS = {
     confAuto: 'Авто',
     confReview: 'Перевір',
     confLow: 'Уточнити',
-    blockTitle: 'Створення заблоковано — знайдено дубль:'
+    blockTitle: 'Створення заблоковано — знайдено дубль:',
+    uploadBtn: 'Завантажити рахунок / прайс',
+    uploadingBtn: 'Розбір файлу...',
+    batchTitle: 'Пакетний розбір рахунку / прайсу',
+    batchSummary: 'Усього позицій:',
+    batchNew: 'Нових:',
+    batchDup: 'Дублів (заблоковані):',
+    batchCreateBtn: 'Створити обрані',
+    batchClose: 'Закрити',
+    batchBadgeNew: 'Новий',
+    batchBadgeDup: 'Дубль'
   }
 };
 
@@ -208,6 +228,10 @@ export default function App() {
   const [searchingCatalog, setSearchingCatalog] = useState(false);
   const [dismissedDuplicates, setDismissedDuplicates] = useState(false);
   const [strictConflicts, setStrictConflicts] = useState([]);
+  const [batchResult, setBatchResult] = useState(null);
+  const [selectedBatchIdx, setSelectedBatchIdx] = useState(new Set());
+  const [uploadingBatch, setUploadingBatch] = useState(false);
+  const fileInputRef = useRef(null);
 
   const t = TRANSLATIONS[language] || TRANSLATIONS.ru;
 
@@ -409,6 +433,55 @@ export default function App() {
     loadProducts();
   };
 
+  const handleFileUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingBatch(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const res = await fetch('/api/products/parse-batch', { method: 'POST', body: fd });
+      if (res.ok) {
+        const data = await res.json();
+        setBatchResult(data);
+        const initialSel = new Set();
+        data.items.forEach((it, idx) => {
+          if (!it.isDuplicate) initialSel.add(idx);
+        });
+        setSelectedBatchIdx(initialSel);
+      }
+    } finally {
+      setUploadingBatch(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleBatchSave = async () => {
+    if (!batchResult) return;
+    const toCreate = batchResult.items.filter((_, idx) => selectedBatchIdx.has(idx));
+    if (!toCreate.length) return;
+    setSaving(true);
+    try {
+      const res = await fetch('/api/products/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: toCreate,
+          status: 'draft',
+          createdByEmail: user?.email || null,
+          createdByName: user?.name || null
+        })
+      });
+      if (res.ok) {
+        setBatchResult(null);
+        setSelectedBatchIdx(new Set());
+        await loadProducts();
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const exportCsv = () => {
     const headers = [t.colTitle, t.std1C, t.brand, t.colArticle, t.colBarcode, t.colUnit, t.packQtyLabel, t.priceInLabel, t.vatRate, t.colGroup1C, t.uktzed, t.dk021, t.colStatus];
     const rows = filteredProducts.map(p => [
@@ -499,6 +572,17 @@ export default function App() {
             <Sparkles size={16} />
             {extracting ? t.extractingBtn : t.extractBtn}
           </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".xlsx,.xls,.csv,.pdf"
+            style={{ display: 'none' }}
+            onChange={handleFileUpload}
+          />
+          <button className="btn" onClick={() => fileInputRef.current?.click()} disabled={uploadingBatch}>
+            <Upload size={16} />
+            {uploadingBatch ? t.uploadingBtn : t.uploadBtn}
+          </button>
         </div>
         <div className="chips">
           <span style={{ fontSize: 12, color: 'var(--text-muted)', alignSelf: 'center' }}>{t.examplesLabel}</span>
@@ -513,6 +597,80 @@ export default function App() {
           ))}
         </div>
       </section>
+
+      {/* Batch Upload Preview Panel */}
+      {batchResult && (
+        <section className="card" style={{ border: '1.5px solid var(--primary)' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 12 }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: 15 }}>{t.batchTitle}</h3>
+              <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 3 }}>
+                {t.batchSummary} <strong>{batchResult.total}</strong> · {t.batchNew} <strong style={{ color: 'var(--success)' }}>{batchResult.newCount}</strong> · {t.batchDup} <strong style={{ color: 'var(--danger)' }}>{batchResult.duplicatesCount}</strong>
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button className="btn btn-success btn-sm" onClick={handleBatchSave} disabled={saving || selectedBatchIdx.size === 0}>
+                <Send size={14} />
+                {t.batchCreateBtn} ({selectedBatchIdx.size})
+              </button>
+              <button className="btn btn-sm" onClick={() => setBatchResult(null)}>
+                <X size={14} />
+                {t.batchClose}
+              </button>
+            </div>
+          </div>
+
+          <div className="table-wrap" style={{ maxHeight: 340, overflowY: 'auto' }}>
+            <table>
+              <thead>
+                <tr>
+                  <th style={{ width: 36 }}></th>
+                  <th>{t.colTitle}</th>
+                  <th>{t.colArticle}</th>
+                  <th>{t.colBarcode}</th>
+                  <th>{t.colUnit}</th>
+                  <th>{t.colGroup1C}</th>
+                  <th>{t.colStatus}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {batchResult.items.map((it, idx) => (
+                  <tr key={idx} style={{ opacity: it.isDuplicate ? 0.7 : 1 }}>
+                    <td>
+                      <input
+                        type="checkbox"
+                        disabled={it.isDuplicate}
+                        checked={selectedBatchIdx.has(idx)}
+                        onChange={(e) => {
+                          const next = new Set(selectedBatchIdx);
+                          if (e.target.checked) next.add(idx);
+                          else next.delete(idx);
+                          setSelectedBatchIdx(next);
+                        }}
+                      />
+                    </td>
+                    <td>
+                      <div style={{ fontWeight: 600 }}>{it.name}</div>
+                      {it.isDuplicate && (
+                        <div style={{ fontSize: 11.5, color: 'var(--danger)' }}>{it.conflicts[0]?.message}</div>
+                      )}
+                    </td>
+                    <td>{it.article || '—'}</td>
+                    <td><code>{it.barcode || '—'}</code></td>
+                    <td>{it.unit}</td>
+                    <td style={{ fontSize: 12 }}>{it.category1C || '—'}</td>
+                    <td>
+                      {it.isDuplicate
+                        ? <span className="badge badge-low">{t.batchBadgeDup}</span>
+                        : <span className="badge badge-high">{t.batchBadgeNew}</span>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       {/* Duplicate Matches Panel */}
       {activeMatches.length > 0 && (
@@ -581,7 +739,12 @@ export default function App() {
       {/* Product Card Builder */}
       <div className="grid-2">
         <section className="card">
-          <h3 style={{ margin: '0 0 14px', fontSize: 15 }}>{t.mainDataTitle}</h3>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
+            <h3 style={{ margin: 0, fontSize: 15 }}>{t.mainDataTitle}</h3>
+            {form.imageUrl && (
+              <img src={form.imageUrl} alt="" style={{ width: 48, height: 48, objectFit: 'contain', borderRadius: 6, border: '1px solid var(--border)' }} />
+            )}
+          </div>
           <div className="field-grid">
             <div className="field full">
               <label className="field-label">

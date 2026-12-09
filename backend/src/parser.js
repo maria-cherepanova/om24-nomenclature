@@ -1,0 +1,286 @@
+const cheerio = require('cheerio');
+const XLSX = require('xlsx');
+const pdfParse = require('pdf-parse');
+
+const KNOWN_BRANDS = [
+  'SvetoCopy', 'Xerox', 'Zoom', 'HP', 'Canon', 'Samsung', 'Logitech',
+  'Mercator', 'Nitrylex', 'Optimum', 'Kleenex', 'Tork', 'BuroMax', 'Buromax',
+  'Axent', 'Economix', 'Norma', 'Monarch', 'ErichKrause', 'Koh-i-Noor',
+  'Bic', 'Pilot', 'Stabilo', 'Schneider', '3M', 'Post-it', 'Scotch',
+  'Dolphin', 'Gala', 'Fairy', 'Domestos', 'Cif', 'Selpak', 'Ruta', 'Zewa'
+];
+
+function extractFromLine(raw, presets = []) {
+  const text = String(raw || '').trim();
+  const lower = text.toLowerCase();
+
+  const priceMatch = text.match(/(\d+(?:[.,]\d{1,2})?)\s*(?:грн|uah|₴)/i);
+  const priceIn = priceMatch ? parseFloat(priceMatch[1].replace(',', '.')) : null;
+
+  const packMatch = text.match(/(\d+)\s*(?:арк|лист|шт|л|мл|кг|г)(?:\s*\/\s*(?:уп|пач|кор|рул))?/i);
+  const packQty = packMatch ? parseFloat(packMatch[1]) : 1;
+
+  let unit = 'шт';
+  if (/\b(пач|пачка|пачек)\b/i.test(text)) unit = 'пач';
+  else if (/\b(уп|упаковка|упаковок)\b/i.test(text)) unit = 'уп';
+  else if (/\b(рул|рулон)\b/i.test(text)) unit = 'рул';
+  else if (/\b(кор|ящ|коробка|ящик)\b/i.test(text)) unit = 'кор';
+  else if (/\b(л|литр|літр)\b/i.test(text)) unit = 'л';
+  else if (/\b(кг)\b/i.test(text)) unit = 'кг';
+
+  const bcMatch = text.match(/\b(\d{8}|\d{12,14})\b/);
+  const barcode = bcMatch ? bcMatch[1] : '';
+
+  const artMatch = text.match(/\b([A-ZА-Я0-9]{2,}-[A-Z0-9-]{2,}|[A-Z]{1,4}\d{3,}[A-Z0-9-]*)\b/);
+  const article = artMatch && artMatch[1] !== barcode ? artMatch[1] : '';
+
+  const brandRegex = new RegExp(`\\b(${KNOWN_BRANDS.join('|')})\\b`, 'i');
+  const brandMatch = text.match(brandRegex);
+  const brand = brandMatch ? brandMatch[1] : '';
+
+  let cleanName = text
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/(\d+(?:[.,]\d{1,2})?)\s*(?:грн|uah|₴)/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  let matchedPreset = null;
+  for (const p of presets) {
+    const kws = p.keywords.split(',').map(k => k.trim().toLowerCase());
+    if (kws.some(k => lower.includes(k))) {
+      matchedPreset = p;
+      break;
+    }
+  }
+
+  const finalUnit = unit !== 'шт' ? unit : (matchedPreset?.defaultUnit || 'шт');
+  const formattedName = cleanName ? cleanName.charAt(0).toUpperCase() + cleanName.slice(1) : '';
+  const fullName1C = [
+    formattedName,
+    brand && !formattedName.toLowerCase().includes(brand.toLowerCase()) ? brand : '',
+    packQty > 1 ? `(${packQty} ${finalUnit})` : ''
+  ].filter(Boolean).join(' ');
+
+  return {
+    name: formattedName,
+    fullName1C,
+    brand,
+    article,
+    barcode,
+    unit: finalUnit,
+    packQty,
+    priceIn,
+    vatRate: matchedPreset?.vatRate || '20%',
+    category1C: matchedPreset?.category1C || '',
+    nomenclatureType: matchedPreset?.nomenclatureType || 'Товар',
+    uktzed: matchedPreset?.uktzed || '',
+    dk021: matchedPreset?.dk021 || '',
+    matchedPreset
+  };
+}
+
+async function scrapeProductUrl(url, presets = []) {
+  let fallbackName = 'Товар по ссылке';
+  try {
+    const u = new URL(url);
+    const slug = u.pathname.split('/').filter(Boolean).pop() || u.hostname;
+    fallbackName = decodeURIComponent(slug).replace(/[-_]+/g, ' ').replace(/\.\w+$/, '').trim();
+    fallbackName = fallbackName.charAt(0).toUpperCase() + fallbackName.slice(1);
+  } catch (_) {}
+
+  const result = {
+    name: fallbackName,
+    brand: '',
+    article: '',
+    barcode: '',
+    priceIn: null,
+    imageUrl: '',
+    description: '',
+    weightKg: null,
+    scrapeStatus: 'ok'
+  };
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    const resp = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7'
+      }
+    });
+    clearTimeout(timeout);
+
+    if (!resp.ok) {
+      result.scrapeStatus = `http_${resp.status}`;
+      const base = extractFromLine(result.name, presets);
+      return { ...base, ...result, name: result.name || base.name };
+    }
+
+    const html = await resp.text();
+    const $ = cheerio.load(html);
+
+    // 1. Try JSON-LD schema.org Product
+    $('script[type="application/ld+json"]').each((_, el) => {
+      try {
+        const rawJson = $(el).html();
+        if (!rawJson) return;
+        const parsed = JSON.parse(rawJson);
+        const nodes = Array.isArray(parsed) ? parsed : (parsed['@graph'] || [parsed]);
+        for (const node of nodes) {
+          if (node && (node['@type'] === 'Product' || (Array.isArray(node['@type']) && node['@type'].includes('Product')))) {
+            if (node.name) result.name = String(node.name).trim();
+            if (node.brand) {
+              result.brand = typeof node.brand === 'string' ? node.brand : (node.brand.name || '');
+            }
+            if (node.sku) result.article = String(node.sku).trim();
+            else if (node.mpn) result.article = String(node.mpn).trim();
+            if (node.gtin13 || node.gtin || node.gtin12 || node.gtin8) {
+              result.barcode = String(node.gtin13 || node.gtin || node.gtin12 || node.gtin8).trim();
+            }
+            if (node.image) {
+              result.imageUrl = Array.isArray(node.image) ? node.image[0] : (typeof node.image === 'string' ? node.image : node.image.url || '');
+            }
+            if (node.description) result.description = String(node.description).replace(/<[^>]+>/g, ' ').trim().slice(0, 400);
+            if (node.offers) {
+              const offer = Array.isArray(node.offers) ? node.offers[0] : node.offers;
+              if (offer?.price) result.priceIn = parseFloat(String(offer.price).replace(',', '.')) || null;
+            }
+            if (node.weight?.value) {
+              result.weightKg = parseFloat(String(node.weight.value).replace(',', '.')) || null;
+            }
+          }
+        }
+      } catch (_) {}
+    });
+
+    // 2. Fallback to OpenGraph / H1 / Title
+    const ogTitle = $('meta[property="og:title"]').attr('content') || $('h1').first().text() || $('title').text() || '';
+    if ((!result.name || result.name === fallbackName) && ogTitle.trim()) {
+      result.name = ogTitle.replace(/\s*[-|–].*(Rozetka|Епіцентр|Epicentr|Prom|Купити).*$/i, '').trim();
+    }
+    if (!result.imageUrl) {
+      result.imageUrl = $('meta[property="og:image"]').attr('content') || '';
+    }
+    if (!result.description) {
+      result.description = ($('meta[property="og:description"]').attr('content') || $('meta[name="description"]').attr('content') || '').trim().slice(0, 400);
+    }
+    if (!result.priceIn) {
+      const metaPrice = $('meta[property="product:price:amount"]').attr('content') || $('meta[itemprop="price"]').attr('content');
+      if (metaPrice) result.priceIn = parseFloat(String(metaPrice).replace(',', '.')) || null;
+    }
+
+    // 3. Scan body text for barcode/article if missing
+    const bodyText = $('body').text().replace(/\s+/g, ' ');
+    if (!result.barcode) {
+      const eanMatch = bodyText.match(/(?:штрих[-\s]?код|ean|barcode)[:\s]*(\d{8}|\d{12,14})/i);
+      if (eanMatch) result.barcode = eanMatch[1];
+    }
+    if (!result.article) {
+      const skuMatch = bodyText.match(/(?:артикул|код товара|код товару|sku)[:\s#]*([A-ZА-Я0-9._-]{3,24})/i);
+      if (skuMatch) result.article = skuMatch[1];
+    }
+  } catch (err) {
+    result.scrapeStatus = err.name === 'AbortError' ? 'timeout' : 'blocked';
+  }
+
+  const lineExtracted = extractFromLine(result.name, presets);
+  return {
+    ...lineExtracted,
+    name: result.name || lineExtracted.name,
+    fullName1C: result.name || lineExtracted.fullName1C,
+    brand: result.brand || lineExtracted.brand,
+    article: result.article || lineExtracted.article,
+    barcode: result.barcode || lineExtracted.barcode,
+    priceIn: result.priceIn ?? lineExtracted.priceIn,
+    imageUrl: result.imageUrl,
+    description: result.description,
+    weightKg: result.weightKg,
+    scrapeStatus: result.scrapeStatus
+  };
+}
+
+function parseExcelBuffer(buffer, presets = []) {
+  const wb = XLSX.read(buffer, { type: 'buffer' });
+  const sheetName = wb.SheetNames[0];
+  const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { header: 1, defval: '' });
+
+  if (!rows.length) return [];
+
+  // Detect header row in first 15 rows
+  let headerIdx = -1;
+  let colMap = {};
+  for (let i = 0; i < Math.min(15, rows.length); i++) {
+    const cells = rows[i].map(c => String(c || '').toLowerCase().trim());
+    const nameCol = cells.findIndex(c => /наимен|наймен|назва|товар|позиц|product|name/.test(c));
+    if (nameCol !== -1) {
+      headerIdx = i;
+      colMap = {
+        name: nameCol,
+        article: cells.findIndex(c => /артикул|sku|код/.test(c)),
+        barcode: cells.findIndex(c => /штрих|ean|barcode/.test(c)),
+        unit: cells.findIndex(c => /^(ед|од|unit)/.test(c)),
+        price: cells.findIndex(c => /цена|ціна|price|сума|сумма/.test(c))
+      };
+      break;
+    }
+  }
+
+  const items = [];
+  const startRow = headerIdx !== -1 ? headerIdx + 1 : 0;
+  for (let i = startRow; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || row.every(c => !String(c || '').trim())) continue;
+
+    let parsed;
+    if (headerIdx !== -1) {
+      const rawName = String(row[colMap.name] || '').trim();
+      if (!rawName || rawName.length < 3 || /^(итого|всього|разом|всего)/i.test(rawName)) continue;
+      parsed = extractFromLine(rawName, presets);
+      if (colMap.article !== -1 && row[colMap.article]) parsed.article = String(row[colMap.article]).trim();
+      if (colMap.barcode !== -1 && row[colMap.barcode]) parsed.barcode = String(row[colMap.barcode]).trim();
+      if (colMap.unit !== -1 && row[colMap.unit]) parsed.unit = String(row[colMap.unit]).trim();
+      if (colMap.price !== -1 && row[colMap.price]) {
+        const p = parseFloat(String(row[colMap.price]).replace(',', '.').replace(/[^\d.]/g, ''));
+        if (!isNaN(p) && p > 0) parsed.priceIn = p;
+      }
+    } else {
+      const line = row.map(c => String(c || '').trim()).filter(Boolean).join(' ');
+      if (line.length < 4 || /^(итого|всього|разом|всего|№)/i.test(line)) continue;
+      parsed = extractFromLine(line, presets);
+    }
+
+    if (parsed.name) items.push(parsed);
+    if (items.length >= 100) break;
+  }
+  return items;
+}
+
+async function parsePdfBuffer(buffer, presets = []) {
+  const data = await pdfParse(buffer);
+  const lines = String(data.text || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const items = [];
+  for (const line of lines) {
+    if (line.length < 6 || line.length > 220) continue;
+    if (/^(рахунок|счет|постачальник|поставщик|покупець|покупатель|ітого|итого|всього|всего|пдв|ндс|iban|єдрпоу|едрпоу|мфо|тел|дата|№)/i.test(line)) continue;
+    if (/^\d+$/.test(line)) continue;
+    // Heuristic: invoice lines usually contain letters and numbers/units
+    if (/\p{L}{3,}/u.test(line)) {
+      const parsed = extractFromLine(line.replace(/^\d+[.)]\s*/, ''), presets);
+      if (parsed.name && parsed.name.length >= 4) {
+        items.push(parsed);
+      }
+    }
+    if (items.length >= 100) break;
+  }
+  return items;
+}
+
+module.exports = {
+  extractFromLine,
+  scrapeProductUrl,
+  parseExcelBuffer,
+  parsePdfBuffer
+};

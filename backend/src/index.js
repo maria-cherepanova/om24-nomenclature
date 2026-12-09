@@ -6,8 +6,15 @@ const helmet = require('helmet');
 const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
+const multer = require('multer');
 const { Pool } = require('pg');
 const { PrismaClient } = require('@prisma/client');
+const { extractFromLine, scrapeProductUrl, parseExcelBuffer, parsePdfBuffer } = require('./parser');
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 }
+});
 
 const prisma = new PrismaClient();
 const app = express();
@@ -313,7 +320,7 @@ app.post('/api/1c/sync-from-om', async (req, res) => {
   }
 });
 
-// Smart extraction endpoint (URL, text, invoice line, barcode)
+// Smart extraction endpoint (URL scraping, text, invoice line, barcode)
 app.post('/api/products/smart-extract', async (req, res) => {
   try {
     const { input = '', sourceType = 'text' } = req.body;
@@ -322,7 +329,6 @@ app.post('/api/products/smart-extract', async (req, res) => {
       return res.status(400).json({ error: 'Пустой запрос для анализа' });
     }
 
-    const lower = raw.toLowerCase();
     let detectedType = sourceType;
     if (raw.startsWith('http://') || raw.startsWith('https://')) {
       detectedType = 'url';
@@ -330,94 +336,164 @@ app.post('/api/products/smart-extract', async (req, res) => {
       detectedType = 'barcode';
     }
 
-    const priceMatch = raw.match(/(\d+(?:[.,]\d{1,2})?)\s*(?:грн|uah|₴)/i);
-    const priceIn = priceMatch ? parseFloat(priceMatch[1].replace(',', '.')) : null;
-
-    const packMatch = raw.match(/(\d+)\s*(?:арк|лист|шт|л|мл|кг|г)(?:\s*\/\s*(?:уп|пач|кор|рул))?/i);
-    const packQty = packMatch ? parseFloat(packMatch[1]) : 1;
-
-    let unit = 'шт';
-    if (/\b(пач|пачка|пачек)\b/i.test(raw)) unit = 'пач';
-    else if (/\b(уп|упаковка|упаковок)\b/i.test(raw)) unit = 'уп';
-    else if (/\b(рул|рулон)\b/i.test(raw)) unit = 'рул';
-    else if (/\b(кор|ящ|коробка|ящик)\b/i.test(raw)) unit = 'кор';
-    else if (/\b(л|литр|літр)\b/i.test(raw)) unit = 'л';
-    else if (/\b(кг)\b/i.test(raw)) unit = 'кг';
-
-    const artMatch = raw.match(/\b([A-ZА-Я0-9]{2,}-[A-Z0-9-]{2,})\b/);
-    const article = artMatch ? artMatch[1] : '';
-
-    const brandMatch = raw.match(/\b(SvetoCopy|Xerox|Zoom|HP|Canon|Samsung|Logitech|Mercator|Nitrylex|Optimum|Kleenex|Tork|BuroMax|Axent|Economix|Norma|Monarch)\b/i);
-    const brand = brandMatch ? brandMatch[1] : '';
-
-    let cleanName = raw
-      .replace(/https?:\/\/\S+/g, '')
-      .replace(/(\d+(?:[.,]\d{1,2})?)\s*(?:грн|uah|₴)/gi, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    if (detectedType === 'url') {
-      try {
-        const u = new URL(raw);
-        const slug = u.pathname.split('/').filter(Boolean).pop() || u.hostname;
-        cleanName = decodeURIComponent(slug).replace(/[-_]+/g, ' ').replace(/\.\w+$/, '').trim();
-      } catch (e) {
-        cleanName = 'Товар по ссылке';
-      }
-    } else if (detectedType === 'barcode') {
-      cleanName = `Товар по штрихкоду ${raw}`;
-    }
-
     const presets = await prisma.categoryPreset.findMany();
-    let matchedPreset = null;
-    for (const p of presets) {
-      const kws = p.keywords.split(',').map(k => k.trim().toLowerCase());
-      if (kws.some(k => lower.includes(k))) {
-        matchedPreset = p;
-        break;
-      }
+    let parsed;
+    if (detectedType === 'url') {
+      parsed = await scrapeProductUrl(raw, presets);
+    } else if (detectedType === 'barcode') {
+      parsed = {
+        ...extractFromLine(raw, presets),
+        name: `Товар по штрихкоду ${raw}`,
+        fullName1C: `Товар по штрихкоду ${raw}`,
+        barcode: raw
+      };
+    } else {
+      parsed = extractFromLine(raw, presets);
     }
 
     // Search full 1C cache for duplicates
-    const barcode = detectedType === 'barcode' ? raw : '';
-    const duplicateMatches = await findCatalogMatches(cleanName, {
-      article,
-      barcode,
+    const duplicateMatches = await findCatalogMatches(parsed.name, {
+      article: parsed.article,
+      barcode: parsed.barcode,
       limit: 8
     });
     const duplicate = duplicateMatches[0] || null;
 
-    const finalUnit = unit !== 'шт' ? unit : (duplicate?.unit || matchedPreset?.defaultUnit || 'шт');
-    const formattedName = cleanName.charAt(0).toUpperCase() + cleanName.slice(1);
-    const fullName1C = [formattedName, brand && !formattedName.toLowerCase().includes(brand.toLowerCase()) ? brand : '', packQty > 1 ? `(${packQty} ${finalUnit})` : '']
-      .filter(Boolean)
-      .join(' ');
-
     res.json({
       sourceType: detectedType,
       sourceInput: raw,
-      name: formattedName,
-      fullName1C,
-      brand,
-      article,
-      barcode,
-      unit: finalUnit,
-      packQty,
-      priceIn,
-      vatRate: duplicate?.vatRate || matchedPreset?.vatRate || '20%',
-      category1C: matchedPreset?.category1C || '',
-      nomenclatureType: matchedPreset?.nomenclatureType || 'Товар',
-      uktzed: duplicate?.uktzed || matchedPreset?.uktzed || '',
-      dk021: matchedPreset?.dk021 || '',
+      name: parsed.name,
+      fullName1C: parsed.fullName1C || parsed.name,
+      brand: parsed.brand || '',
+      article: parsed.article || '',
+      barcode: parsed.barcode || '',
+      unit: parsed.unit !== 'шт' ? parsed.unit : (duplicate?.unit || parsed.unit || 'шт'),
+      packQty: parsed.packQty || 1,
+      priceIn: parsed.priceIn ?? null,
+      vatRate: duplicate?.vatRate || parsed.vatRate || '20%',
+      category1C: parsed.category1C || '',
+      nomenclatureType: parsed.nomenclatureType || 'Товар',
+      uktzed: duplicate?.uktzed || parsed.uktzed || '',
+      dk021: parsed.dk021 || '',
+      weightKg: parsed.weightKg ?? null,
+      imageUrl: parsed.imageUrl || '',
+      description: parsed.description || '',
+      scrapeStatus: parsed.scrapeStatus || null,
       duplicateMatch: duplicate,
       duplicateMatches,
       confidence: {
-        name: formattedName ? 'high' : 'low',
-        category1C: matchedPreset ? 'high' : 'review',
-        uktzed: matchedPreset?.uktzed ? 'review' : 'low',
+        name: parsed.name ? 'high' : 'low',
+        category1C: parsed.matchedPreset ? 'high' : 'review',
+        uktzed: parsed.uktzed ? 'review' : 'low',
         unit: 'high'
       }
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Batch parse endpoint (Excel .xlsx/.xls/.csv, PDF, or multi-line pasted text)
+app.post('/api/products/parse-batch', upload.single('file'), async (req, res) => {
+  try {
+    const presets = await prisma.categoryPreset.findMany();
+    let parsedItems = [];
+
+    if (req.file) {
+      const ext = path.extname(req.file.originalname).toLowerCase();
+      if (['.xlsx', '.xls', '.csv'].includes(ext)) {
+        parsedItems = parseExcelBuffer(req.file.buffer, presets);
+      } else if (ext === '.pdf') {
+        parsedItems = await parsePdfBuffer(req.file.buffer, presets);
+      } else {
+        return res.status(400).json({ error: `Неподдерживаемый формат файла: ${ext}. Разрешены .xlsx, .xls, .csv, .pdf` });
+      }
+    } else if (req.body?.text) {
+      const lines = String(req.body.text).split(/\r?\n/).map(l => l.trim()).filter(l => l.length >= 4);
+      parsedItems = lines.slice(0, 100).map(l => extractFromLine(l.replace(/^\d+[.)]\s*/, ''), presets));
+    } else {
+      return res.status(400).json({ error: 'Передайте файл или текст со списком товаров' });
+    }
+
+    // Check every parsed item against 1C catalog & existing drafts
+    const enriched = [];
+    for (const item of parsedItems) {
+      const conflicts = await checkStrictDuplicates({
+        name: item.name,
+        fullName1C: item.fullName1C,
+        article: item.article,
+        barcode: item.barcode
+      });
+      const fuzzyMatches = conflicts.length === 0
+        ? await findCatalogMatches(item.name, { article: item.article, barcode: item.barcode, limit: 2 })
+        : [];
+      enriched.push({
+        ...item,
+        sourceType: req.file ? 'file' : 'batch_text',
+        conflicts,
+        isDuplicate: conflicts.length > 0,
+        fuzzyMatch: fuzzyMatches[0] || null
+      });
+    }
+
+    res.json({
+      total: enriched.length,
+      duplicatesCount: enriched.filter(x => x.isDuplicate).length,
+      newCount: enriched.filter(x => !x.isDuplicate).length,
+      items: enriched
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Bulk create non-duplicate products
+app.post('/api/products/batch', async (req, res) => {
+  try {
+    const { items = [], status = 'draft', createdByEmail = null, createdByName = null } = req.body || {};
+    const created = [];
+    const skipped = [];
+
+    for (const data of items) {
+      if (!data?.name?.trim()) continue;
+      const conflicts = await checkStrictDuplicates({
+        name: data.name,
+        fullName1C: data.fullName1C,
+        article: data.article,
+        barcode: data.barcode
+      });
+      if (conflicts.length > 0) {
+        skipped.push({ name: data.name, reason: conflicts[0].message });
+        continue;
+      }
+      const item = await prisma.productDraft.create({
+        data: {
+          sourceType: data.sourceType || 'file',
+          name: String(data.name).trim(),
+          fullName1C: String(data.fullName1C || data.name).trim(),
+          brand: data.brand ? String(data.brand).trim() : null,
+          article: data.article ? String(data.article).trim() : null,
+          barcode: data.barcode ? String(data.barcode).trim() : null,
+          unit: data.unit || 'шт',
+          packQty: data.packQty ? parseFloat(data.packQty) : 1,
+          priceIn: data.priceIn ? parseFloat(data.priceIn) : null,
+          vatRate: data.vatRate || '20%',
+          category1C: data.category1C || null,
+          nomenclatureType: data.nomenclatureType || 'Товар',
+          uktzed: data.uktzed || null,
+          dk021: data.dk021 || null,
+          weightKg: data.weightKg ? parseFloat(data.weightKg) : null,
+          imageUrl: data.imageUrl || null,
+          description: data.description || null,
+          status,
+          createdByEmail,
+          createdByName
+        }
+      });
+      created.push(item);
+    }
+
+    res.status(201).json({ createdCount: created.length, skippedCount: skipped.length, created, skipped });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
