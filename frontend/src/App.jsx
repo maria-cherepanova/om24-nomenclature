@@ -1,9 +1,152 @@
 import React, { useState, useEffect } from 'react';
 import {
   Sparkles, PackagePlus, Search, AlertTriangle, CheckCircle2,
-  Trash2, Send, Sun, Moon, ChevronDown, ChevronUp, FileSpreadsheet,
+  Trash2, Send, ChevronDown, ChevronUp, FileSpreadsheet,
   RefreshCw, Database, Copy
 } from 'lucide-react';
+
+const TRANSLATIONS = {
+  ru: {
+    title: 'Создание товаров (1С)',
+    subtitle: 'Проверка дублей по всей базе 1С и быстрое оформление новых карточек',
+    dbLabel: 'База 1С:',
+    itemsWord: 'товаров',
+    syncBtn: 'Обновить базу 1С',
+    syncingBtn: 'Синхронизация...',
+    syncTitle: 'Синхронизировать справочник 1С из Канбана закупок',
+    smartTitle: 'Введите название, артикул, штрихкод или вставьте ссылку',
+    searching1C: 'Ищу в базе 1С...',
+    smartPlaceholder: 'Начните ввод для мгновенной проверки по 11 400+ товарам 1С или нажмите «Распознать»...',
+    extractBtn: 'Распознать',
+    extractingBtn: 'Анализ...',
+    examplesLabel: 'Примеры:',
+    dupFound: 'Найдено в вашей базе 1С:',
+    dupSingle: 'совпадение',
+    dupPlural: 'совпадения(ий)',
+    dupHint: 'Проверьте список ниже — возможно, этот товар уже заведён в 1С и создавать новый не нужно',
+    dupDismiss: 'Это другой товар, создаю новый',
+    colCode1C: 'Код 1С',
+    colName1C: 'Наименование в 1С',
+    colArticle: 'Артикул',
+    colBarcode: 'Штрихкод',
+    colVatType: 'НДС / Тип',
+    colMatch: 'Совпадение',
+    colAction: 'Действие',
+    useTemplate: 'Взять за основу',
+    mainDataTitle: 'Основные данные товара',
+    workName: 'Рабочее название',
+    workNamePh: 'Название товара',
+    std1C: 'Стандарт для 1С:',
+    brand: 'Бренд',
+    brandPh: 'Например, SvetoCopy',
+    supplierSku: 'Артикул поставщика',
+    skuPh: 'SKU / Артикул',
+    barcodeLabel: 'Штрихкод (EAN)',
+    priceInLabel: 'Входящая цена, грн',
+    unitLabel: 'Единица измерения',
+    packQtyLabel: 'Кол-во в упаковке',
+    reqsTitle: 'Реквизиты 1С (автоподстановка)',
+    folder1C: 'Папка / Группа в 1С',
+    chooseGroup: 'Выберите группу...',
+    uktzed: 'УКТ ЗЕД',
+    vatRate: 'Ставка НДС',
+    noVat: 'Без НДС',
+    extraReqs: 'Дополнительные реквизиты (ДК 021:2015, вес)',
+    dk021: 'Код ДК 021:2015',
+    weightKg: 'Вес, кг',
+    saveDraft: 'Сохранить черновик',
+    sendTo1C: 'В очередь 1С',
+    queueTitle: 'Очередь и созданные карточки',
+    searchPh: 'Поиск...',
+    allStatuses: 'Все статусы',
+    statusDrafts: 'Черновики',
+    statusReady: 'Готово к 1С',
+    statusSynced: 'В 1С',
+    statusReview: 'На проверке',
+    statusDraft: 'Черновик',
+    exportCsv: 'Экспорт CSV',
+    colTitle: 'Название',
+    colSkuBrand: 'Артикул / Бренд',
+    colUnit: 'Ед.',
+    colGroup1C: 'Группа 1С',
+    colStatus: 'Статус',
+    colActions: 'Действия',
+    emptyTable: 'Пока нет карточек. Вставьте ссылку или текст товара выше, чтобы создать первую.',
+    confAuto: 'Авто',
+    confReview: 'Проверь',
+    confLow: 'Уточнить'
+  },
+  ua: {
+    title: 'Створення товарів (1С)',
+    subtitle: 'Перевірка дублів по всій базі 1С та швидке оформлення нових карток',
+    dbLabel: 'База 1С:',
+    itemsWord: 'товарів',
+    syncBtn: 'Оновити базу 1С',
+    syncingBtn: 'Синхронізація...',
+    syncTitle: 'Синхронізувати довідник 1С з Канбану закупівель',
+    smartTitle: 'Введіть назву, артикул, штрихкод або вставте посилання',
+    searching1C: 'Шукаю в базі 1С...',
+    smartPlaceholder: 'Почніть введення для миттєвої перевірки по 11 400+ товарах 1С або натисніть «Розпізнати»...',
+    extractBtn: 'Розпізнати',
+    extractingBtn: 'Аналіз...',
+    examplesLabel: 'Приклади:',
+    dupFound: 'Знайдено у вашій базі 1С:',
+    dupSingle: 'збіг',
+    dupPlural: 'збіги(ів)',
+    dupHint: 'Перевірте список нижче — можливо, цей товар вже є в 1С і створювати новий не потрібно',
+    dupDismiss: 'Це інший товар, створюю новий',
+    colCode1C: 'Код 1С',
+    colName1C: 'Найменування в 1С',
+    colArticle: 'Артикул',
+    colBarcode: 'Штрихкод',
+    colVatType: 'ПДВ / Тип',
+    colMatch: 'Збіг',
+    colAction: 'Дія',
+    useTemplate: 'Взяти за основу',
+    mainDataTitle: 'Основні дані товару',
+    workName: 'Робоча назва',
+    workNamePh: 'Назва товару',
+    std1C: 'Стандарт для 1С:',
+    brand: 'Бренд',
+    brandPh: 'Наприклад, SvetoCopy',
+    supplierSku: 'Артикул постачальника',
+    skuPh: 'SKU / Артикул',
+    barcodeLabel: 'Штрихкод (EAN)',
+    priceInLabel: 'Вхідна ціна, грн',
+    unitLabel: 'Одиниця виміру',
+    packQtyLabel: 'К-сть в упаковці',
+    reqsTitle: 'Реквізити 1С (автопідстановка)',
+    folder1C: 'Папка / Група в 1С',
+    chooseGroup: 'Оберіть групу...',
+    uktzed: 'УКТ ЗЕД',
+    vatRate: 'Ставка ПДВ',
+    noVat: 'Без ПДВ',
+    extraReqs: 'Додаткові реквізити (ДК 021:2015, вага)',
+    dk021: 'Код ДК 021:2015',
+    weightKg: 'Вага, кг',
+    saveDraft: 'Зберегти чернетку',
+    sendTo1C: 'В чергу 1С',
+    queueTitle: 'Черга та створені картки',
+    searchPh: 'Пошук...',
+    allStatuses: 'Усі статуси',
+    statusDrafts: 'Чернетки',
+    statusReady: 'Готово до 1С',
+    statusSynced: 'В 1С',
+    statusReview: 'На перевірці',
+    statusDraft: 'Чернетка',
+    exportCsv: 'Експорт CSV',
+    colTitle: 'Назва',
+    colSkuBrand: 'Артикул / Бренд',
+    colUnit: 'Од.',
+    colGroup1C: 'Група 1С',
+    colStatus: 'Статус',
+    colActions: 'Дії',
+    emptyTable: 'Поки що немає карток. Вставте посилання або текст товару вище, щоб створити першу.',
+    confAuto: 'Авто',
+    confReview: 'Перевір',
+    confLow: 'Уточнити'
+  }
+};
 
 const EMPTY_FORM = {
   sourceType: 'text',
@@ -35,8 +178,18 @@ const EXAMPLES = [
   '4044572412034'
 ];
 
+function getInitialParam(name, fallback) {
+  try {
+    const p = new URLSearchParams(window.location.search);
+    return p.get(name) || fallback;
+  } catch (_) {
+    return fallback;
+  }
+}
+
 export default function App() {
-  const [theme, setTheme] = useState('light');
+  const [theme, setTheme] = useState(() => getInitialParam('theme', 'light') === 'dark' ? 'dark' : 'light');
+  const [language, setLanguage] = useState(() => getInitialParam('lang', 'ru') === 'ua' ? 'ua' : 'ru');
   const [smartInput, setSmartInput] = useState('');
   const [extracting, setExtracting] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
@@ -48,19 +201,35 @@ export default function App() {
   const [saving, setSaving] = useState(false);
   const [user, setUser] = useState(null);
 
-  // 1C catalog stats & live duplicate matches
   const [catalogStats, setCatalogStats] = useState({ totalItems: 0, lastSyncAt: null, syncing: false });
   const [liveMatches, setLiveMatches] = useState([]);
   const [searchingCatalog, setSearchingCatalog] = useState(false);
   const [dismissedDuplicates, setDismissedDuplicates] = useState(false);
 
+  const t = TRANSLATIONS[language] || TRANSLATIONS.ru;
+
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
+  // Listen to parent CRM postMessage for theme & language changes
+  useEffect(() => {
+    const onMessage = (event) => {
+      if (!event.data || typeof event.data !== 'object') return;
+      if (event.data.type === 'CRM_THEME_CHANGE' && event.data.theme) {
+        setTheme(event.data.theme === 'dark' ? 'dark' : 'light');
+      }
+      if (event.data.type === 'CRM_LANGUAGE_CHANGE' && event.data.language) {
+        setLanguage(event.data.language === 'ua' || event.data.language === 'uk' ? 'ua' : 'ru');
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
+
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const ssoToken = params.get('ssoToken');
+    const ssoToken = params.get('sso') || params.get('ssoToken');
     if (ssoToken) {
       fetch('/api/sso/verify', {
         method: 'POST',
@@ -76,7 +245,6 @@ export default function App() {
     fetch('/api/presets').then(r => r.json()).then(setPresets).catch(() => {});
   }, []);
 
-  // Debounced live search in 1C catalog as user types
   useEffect(() => {
     const q = smartInput.trim();
     if (q.length < 2) {
@@ -208,7 +376,7 @@ export default function App() {
   };
 
   const exportCsv = () => {
-    const headers = ['Название', 'Полное наименование 1С', 'Бренд', 'Артикул', 'Штрихкод', 'Ед.', 'Фасовка', 'Цена', 'НДС', 'Папка 1С', 'УКТ ЗЕД', 'ДК 021:2015', 'Статус'];
+    const headers = [t.colTitle, t.std1C, t.brand, t.colArticle, t.colBarcode, t.colUnit, t.packQtyLabel, t.priceInLabel, t.vatRate, t.colGroup1C, t.uktzed, t.dk021, t.colStatus];
     const rows = filteredProducts.map(p => [
       p.name, p.fullName1C || '', p.brand || '', p.article || '', p.barcode || '',
       p.unit, p.packQty, p.priceIn ?? '', p.vatRate, p.category1C || '', p.uktzed || '', p.dk021 || '', p.status
@@ -238,16 +406,16 @@ export default function App() {
   const renderConfidence = (key) => {
     const c = form.confidence?.[key];
     if (!c) return null;
-    if (c === 'high') return <span className="badge badge-high">Авто</span>;
-    if (c === 'review') return <span className="badge badge-review">Проверь</span>;
-    return <span className="badge badge-low">Уточнить</span>;
+    if (c === 'high') return <span className="badge badge-high">{t.confAuto}</span>;
+    if (c === 'review') return <span className="badge badge-review">{t.confReview}</span>;
+    return <span className="badge badge-low">{t.confLow}</span>;
   };
 
   const statusLabel = (s) => {
-    if (s === 'ready_for_1c') return <span className="badge badge-high">Готово к 1С</span>;
-    if (s === 'synced_1c') return <span className="badge badge-high">В 1С</span>;
-    if (s === 'review') return <span className="badge badge-review">На проверке</span>;
-    return <span className="badge badge-neutral">Черновик</span>;
+    if (s === 'ready_for_1c') return <span className="badge badge-high">{t.statusReady}</span>;
+    if (s === 'synced_1c') return <span className="badge badge-high">{t.statusSynced}</span>;
+    if (s === 'review') return <span className="badge badge-review">{t.statusReview}</span>;
+    return <span className="badge badge-neutral">{t.statusDraft}</span>;
   };
 
   const activeMatches = !dismissedDuplicates
@@ -260,23 +428,20 @@ export default function App() {
         <div className="brand">
           <div className="brand-icon"><PackagePlus size={22} /></div>
           <div>
-            <h1>Создание товаров (1С)</h1>
-            <p>Проверка дублей по всей базе 1С и быстрое оформление новых карточек</p>
+            <h1>{t.title}</h1>
+            <p>{t.subtitle}</p>
           </div>
         </div>
         <div className="topbar-actions">
           <span className="badge badge-neutral" style={{ padding: '5px 10px', fontSize: 12 }}>
             <Database size={13} />
-            База 1С: <strong>{catalogStats.totalItems.toLocaleString('ru-RU')}</strong> товаров
+            {t.dbLabel} <strong>{catalogStats.totalItems.toLocaleString('ru-RU')}</strong> {t.itemsWord}
           </span>
-          <button className="btn btn-sm" onClick={handleSyncCatalog} disabled={catalogStats.syncing} title="Синхронизировать справочник 1С из Канбана закупок">
+          <button className="btn btn-sm" onClick={handleSyncCatalog} disabled={catalogStats.syncing} title={t.syncTitle}>
             <RefreshCw size={14} className={catalogStats.syncing ? 'spin' : ''} />
-            {catalogStats.syncing ? 'Синхронизация...' : 'Обновить базу 1С'}
+            {catalogStats.syncing ? t.syncingBtn : t.syncBtn}
           </button>
           {user && <span className="badge badge-neutral">{user.name || user.email}</span>}
-          <button className="btn btn-sm" onClick={() => setTheme(t => t === 'light' ? 'dark' : 'light')}>
-            {theme === 'light' ? <Moon size={15} /> : <Sun size={15} />}
-          </button>
         </div>
       </header>
 
@@ -285,25 +450,25 @@ export default function App() {
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 15 }}>
             <Sparkles size={18} color="var(--primary)" />
-            Введите название, артикул, штрихкод или вставьте ссылку
+            {t.smartTitle}
           </div>
-          {searchingCatalog && <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Ищу в базе 1С...</span>}
+          {searchingCatalog && <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{t.searching1C}</span>}
         </div>
         <div className="smart-input-row">
           <input
             className="input smart-input"
-            placeholder="Начните ввод для мгновенной проверки по 11 400+ товарам 1С или нажмите «Распознать»..."
+            placeholder={t.smartPlaceholder}
             value={smartInput}
             onChange={e => setSmartInput(e.target.value)}
             onKeyDown={e => e.key === 'Enter' && handleSmartExtract()}
           />
           <button className="btn btn-primary" onClick={() => handleSmartExtract()} disabled={extracting}>
             <Sparkles size={16} />
-            {extracting ? 'Анализ...' : 'Распознать'}
+            {extracting ? t.extractingBtn : t.extractBtn}
           </button>
         </div>
         <div className="chips">
-          <span style={{ fontSize: 12, color: 'var(--text-muted)', alignSelf: 'center' }}>Примеры:</span>
+          <span style={{ fontSize: 12, color: 'var(--text-muted)', alignSelf: 'center' }}>{t.examplesLabel}</span>
           {EXAMPLES.map((ex, idx) => (
             <button
               key={idx}
@@ -324,15 +489,15 @@ export default function App() {
               <AlertTriangle size={20} color="var(--warning)" />
               <div>
                 <strong style={{ fontSize: 14.5 }}>
-                  Найдено в вашей базе 1С: {activeMatches.length} {activeMatches.length === 1 ? 'совпадение' : 'совпадения(ий)'}
+                  {t.dupFound} {activeMatches.length} {activeMatches.length === 1 ? t.dupSingle : t.dupPlural}
                 </strong>
                 <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                  Проверьте список ниже — возможно, этот товар уже заведён в 1С и создавать новый не нужно
+                  {t.dupHint}
                 </div>
               </div>
             </div>
             <button className="btn btn-sm" onClick={() => setDismissedDuplicates(true)}>
-              Это другой товар, создаю новый
+              {t.dupDismiss}
             </button>
           </div>
 
@@ -340,13 +505,13 @@ export default function App() {
             <table>
               <thead>
                 <tr>
-                  <th>Код 1С</th>
-                  <th>Наименование в 1С</th>
-                  <th>Артикул</th>
-                  <th>Штрихкод</th>
-                  <th>НДС / Тип</th>
-                  <th>Совпадение</th>
-                  <th style={{ textAlign: 'right' }}>Действие</th>
+                  <th>{t.colCode1C}</th>
+                  <th>{t.colName1C}</th>
+                  <th>{t.colArticle}</th>
+                  <th>{t.colBarcode}</th>
+                  <th>{t.colVatType}</th>
+                  <th>{t.colMatch}</th>
+                  <th style={{ textAlign: 'right' }}>{t.colAction}</th>
                 </tr>
               </thead>
               <tbody>
@@ -367,9 +532,9 @@ export default function App() {
                       </span>
                     </td>
                     <td style={{ textAlign: 'right' }}>
-                      <button className="btn btn-sm" onClick={() => useCatalogItemAsTemplate(item)} title="Скопировать поля в карточку как шаблон">
+                      <button className="btn btn-sm" onClick={() => useCatalogItemAsTemplate(item)}>
                         <Copy size={13} />
-                        Взять за основу
+                        {t.useTemplate}
                       </button>
                     </td>
                   </tr>
@@ -383,49 +548,49 @@ export default function App() {
       {/* Product Card Builder */}
       <div className="grid-2">
         <section className="card">
-          <h3 style={{ margin: '0 0 14px', fontSize: 15 }}>Основные данные товара</h3>
+          <h3 style={{ margin: '0 0 14px', fontSize: 15 }}>{t.mainDataTitle}</h3>
           <div className="field-grid">
             <div className="field full">
               <label className="field-label">
-                <span>Рабочее название</span>
+                <span>{t.workName}</span>
                 {renderConfidence('name')}
               </label>
               <input
                 className="input"
                 value={form.name}
                 onChange={e => setForm({ ...form, name: e.target.value })}
-                placeholder="Название товара"
+                placeholder={t.workNamePh}
               />
               {form.fullName1C && (
                 <div className="preview-1c">
-                  <span style={{ color: 'var(--text-muted)' }}>Стандарт для 1С: </span>
+                  <span style={{ color: 'var(--text-muted)' }}>{t.std1C} </span>
                   <strong>{form.fullName1C}</strong>
                 </div>
               )}
             </div>
 
             <div className="field">
-              <label className="field-label"><span>Бренд</span></label>
-              <input className="input" value={form.brand} onChange={e => setForm({ ...form, brand: e.target.value })} placeholder="Например, SvetoCopy" />
+              <label className="field-label"><span>{t.brand}</span></label>
+              <input className="input" value={form.brand} onChange={e => setForm({ ...form, brand: e.target.value })} placeholder={t.brandPh} />
             </div>
 
             <div className="field">
-              <label className="field-label"><span>Артикул поставщика</span></label>
-              <input className="input" value={form.article} onChange={e => setForm({ ...form, article: e.target.value })} placeholder="SKU / Артикул" />
+              <label className="field-label"><span>{t.supplierSku}</span></label>
+              <input className="input" value={form.article} onChange={e => setForm({ ...form, article: e.target.value })} placeholder={t.skuPh} />
             </div>
 
             <div className="field">
-              <label className="field-label"><span>Штрихкод (EAN)</span></label>
+              <label className="field-label"><span>{t.barcodeLabel}</span></label>
               <input className="input" value={form.barcode} onChange={e => setForm({ ...form, barcode: e.target.value })} placeholder="482..." />
             </div>
 
             <div className="field">
-              <label className="field-label"><span>Входящая цена, грн</span></label>
+              <label className="field-label"><span>{t.priceInLabel}</span></label>
               <input className="input" type="number" step="0.01" value={form.priceIn} onChange={e => setForm({ ...form, priceIn: e.target.value })} placeholder="0.00" />
             </div>
 
             <div className="field">
-              <label className="field-label"><span>Единица измерения</span>{renderConfidence('unit')}</label>
+              <label className="field-label"><span>{t.unitLabel}</span>{renderConfidence('unit')}</label>
               <select className="select" value={form.unit} onChange={e => setForm({ ...form, unit: e.target.value })}>
                 <option value="шт">шт</option>
                 <option value="пач">пач</option>
@@ -438,19 +603,19 @@ export default function App() {
             </div>
 
             <div className="field">
-              <label className="field-label"><span>Кол-во в упаковке</span></label>
+              <label className="field-label"><span>{t.packQtyLabel}</span></label>
               <input className="input" type="number" value={form.packQty} onChange={e => setForm({ ...form, packQty: e.target.value })} />
             </div>
           </div>
         </section>
 
         <section className="card">
-          <h3 style={{ margin: '0 0 14px', fontSize: 15 }}>Реквизиты 1С (автоподстановка)</h3>
+          <h3 style={{ margin: '0 0 14px', fontSize: 15 }}>{t.reqsTitle}</h3>
           <div className="field-grid">
             <div className="field full">
-              <label className="field-label"><span>Папка / Группа в 1С</span>{renderConfidence('category1C')}</label>
+              <label className="field-label"><span>{t.folder1C}</span>{renderConfidence('category1C')}</label>
               <select className="select" value={form.category1C} onChange={e => setForm({ ...form, category1C: e.target.value })}>
-                <option value="">Выберите группу...</option>
+                <option value="">{t.chooseGroup}</option>
                 {presets.map(p => (
                   <option key={p.id} value={p.category1C}>{p.category1C}</option>
                 ))}
@@ -458,17 +623,17 @@ export default function App() {
             </div>
 
             <div className="field">
-              <label className="field-label"><span>УКТ ЗЕД</span>{renderConfidence('uktzed')}</label>
+              <label className="field-label"><span>{t.uktzed}</span>{renderConfidence('uktzed')}</label>
               <input className="input" value={form.uktzed} onChange={e => setForm({ ...form, uktzed: e.target.value })} placeholder="4802 56 20 00" />
             </div>
 
             <div className="field">
-              <label className="field-label"><span>Ставка НДС</span></label>
+              <label className="field-label"><span>{t.vatRate}</span></label>
               <select className="select" value={form.vatRate} onChange={e => setForm({ ...form, vatRate: e.target.value })}>
                 <option value="20%">20%</option>
                 <option value="7%">7%</option>
                 <option value="0%">0%</option>
-                <option value="Без НДС">Без НДС</option>
+                <option value="Без НДС">{t.noVat}</option>
               </select>
             </div>
           </div>
@@ -479,17 +644,17 @@ export default function App() {
             onClick={() => setShowTechFields(s => !s)}
           >
             {showTechFields ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-            Дополнительные реквизиты (ДК 021:2015, вес)
+            {t.extraReqs}
           </button>
 
           {showTechFields && (
             <div className="field-grid" style={{ marginTop: 12 }}>
               <div className="field">
-                <label className="field-label"><span>Код ДК 021:2015</span></label>
+                <label className="field-label"><span>{t.dk021}</span></label>
                 <input className="input" value={form.dk021} onChange={e => setForm({ ...form, dk021: e.target.value })} placeholder="30197630-1" />
               </div>
               <div className="field">
-                <label className="field-label"><span>Вес, кг</span></label>
+                <label className="field-label"><span>{t.weightKg}</span></label>
                 <input className="input" type="number" step="0.01" value={form.weightKg} onChange={e => setForm({ ...form, weightKg: e.target.value })} placeholder="0.00" />
               </div>
             </div>
@@ -497,11 +662,11 @@ export default function App() {
 
           <div style={{ display: 'flex', gap: 10, marginTop: 18 }}>
             <button className="btn" style={{ flex: 1 }} onClick={() => handleSave('draft')} disabled={saving || !form.name}>
-              Сохранить черновик
+              {t.saveDraft}
             </button>
             <button className="btn btn-success" style={{ flex: 1 }} onClick={() => handleSave('ready_for_1c')} disabled={saving || !form.name}>
               <Send size={15} />
-              В очередь 1С
+              {t.sendTo1C}
             </button>
           </div>
         </section>
@@ -510,27 +675,27 @@ export default function App() {
       {/* Queue / Drafts Table */}
       <section className="card">
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 14 }}>
-          <h3 style={{ margin: 0, fontSize: 15 }}>Очередь и созданные карточки ({filteredProducts.length})</h3>
+          <h3 style={{ margin: 0, fontSize: 15 }}>{t.queueTitle} ({filteredProducts.length})</h3>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <div style={{ position: 'relative' }}>
               <input
                 className="input"
                 style={{ paddingLeft: 32, width: 220 }}
-                placeholder="Поиск..."
+                placeholder={t.searchPh}
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
               />
               <Search size={15} style={{ position: 'absolute', left: 10, top: 11, color: 'var(--text-muted)' }} />
             </div>
             <select className="select" style={{ width: 160 }} value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
-              <option value="all">Все статусы</option>
-              <option value="draft">Черновики</option>
-              <option value="ready_for_1c">Готово к 1С</option>
-              <option value="synced_1c">В 1С</option>
+              <option value="all">{t.allStatuses}</option>
+              <option value="draft">{t.statusDrafts}</option>
+              <option value="ready_for_1c">{t.statusReady}</option>
+              <option value="synced_1c">{t.statusSynced}</option>
             </select>
             <button className="btn btn-sm" onClick={exportCsv}>
               <FileSpreadsheet size={15} />
-              Экспорт CSV
+              {t.exportCsv}
             </button>
           </div>
         </div>
@@ -539,20 +704,20 @@ export default function App() {
           <table>
             <thead>
               <tr>
-                <th>Название</th>
-                <th>Артикул / Бренд</th>
-                <th>Ед.</th>
-                <th>Группа 1С</th>
-                <th>УКТ ЗЕД</th>
-                <th>Статус</th>
-                <th style={{ textAlign: 'right' }}>Действия</th>
+                <th>{t.colTitle}</th>
+                <th>{t.colSkuBrand}</th>
+                <th>{t.colUnit}</th>
+                <th>{t.colGroup1C}</th>
+                <th>{t.uktzed}</th>
+                <th>{t.colStatus}</th>
+                <th style={{ textAlign: 'right' }}>{t.colActions}</th>
               </tr>
             </thead>
             <tbody>
               {filteredProducts.length === 0 ? (
                 <tr>
                   <td colSpan={7} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 28 }}>
-                    Пока нет карточек. Вставьте ссылку или текст товара выше, чтобы создать первую.
+                    {t.emptyTable}
                   </td>
                 </tr>
               ) : filteredProducts.map(p => (
@@ -571,11 +736,11 @@ export default function App() {
                   <td style={{ textAlign: 'right' }}>
                     <div style={{ display: 'inline-flex', gap: 6 }}>
                       {p.status === 'draft' && (
-                        <button className="btn btn-sm" title="Отправить в очередь 1С" onClick={() => handleUpdateStatus(p.id, 'ready_for_1c')}>
+                        <button className="btn btn-sm" onClick={() => handleUpdateStatus(p.id, 'ready_for_1c')}>
                           <CheckCircle2 size={14} color="var(--success)" />
                         </button>
                       )}
-                      <button className="btn btn-sm" title="Удалить" onClick={() => handleDelete(p.id)}>
+                      <button className="btn btn-sm" onClick={() => handleDelete(p.id)}>
                         <Trash2 size={14} color="var(--danger)" />
                       </button>
                     </div>
