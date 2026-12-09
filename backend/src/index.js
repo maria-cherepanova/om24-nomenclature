@@ -103,6 +103,7 @@ async function syncFromOfficemanager() {
 
     syncState.lastSyncAt = new Date().toISOString();
     syncState.lastSyncCount = mapped.length;
+    await refreshCatalogIndex();
     console.log(`[OM SYNC] Synced ${mapped.length} real 1C products from officemanager`);
     return { ok: true, count: mapped.length, lastSyncAt: syncState.lastSyncAt };
   } catch (err) {
@@ -140,70 +141,108 @@ async function seedDefaults() {
   }
 }
 
-// Fast multi-factor search across full Catalog1CCache
+// Bilingual RU <-> UA normalization & synonym expansion
+function crossLangNorm(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[ііїы]/g, 'и')
+    .replace(/[єэё]/g, 'е')
+    .replace(/ґ/g, 'г')
+    .replace(/['’`"]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const BILINGUAL_GROUPS = [
+  ['бумаг', 'папир', 'папер'],
+  ['карандаш', 'оливец', 'оливц'],
+  ['шариков', 'кулков'],
+  ['перчатк', 'рукавичк'],
+  ['мусор', 'смитт'],
+  ['мыл', 'мил'],
+  ['салфет', 'сервет'],
+  ['полотен', 'рушник'],
+  ['коф', 'кав'],
+  ['растворим', 'розчин'],
+  ['сахар', 'цукор'],
+  ['тетрад', 'зошит'],
+  ['скоросшивател', 'швидкозшивач'],
+  ['скреп', 'скрип'],
+  ['ножниц', 'ножиц'],
+  ['ластик', 'гумк'],
+  ['ведр', 'видр'],
+  ['мешок', 'мешк', 'мишок', 'мишк'],
+  ['средств', 'засиб', 'засоб'],
+  ['моющ', 'мий', 'миюч'],
+  ['чистящ', 'чистяч'],
+  ['черн', 'чорн'],
+  ['бел', 'бил'],
+  ['красн', 'червон'],
+  ['желт', 'жовт'],
+  ['прозрачн', 'прозор'],
+  ['лист', 'арк'],
+  ['лент', 'стричк'],
+  ['набор', 'набир'],
+  ['тарелк', 'тарилк'],
+  ['стакан', 'склянк'],
+  ['короб', 'ящ'],
+  ['пачк', 'пач'],
+  ['упаков', 'уп']
+];
+
+function expandTokenVariants(rawToken) {
+  const norm = crossLangNorm(rawToken);
+  if (!norm) return [];
+  const variants = new Set([norm]);
+  if (norm.length >= 5) {
+    variants.add(norm.slice(0, norm.length - 1));
+    variants.add(norm.slice(0, norm.length - 2));
+  }
+  for (const grp of BILINGUAL_GROUPS) {
+    if (grp.some(stem => norm.startsWith(stem) || stem.startsWith(norm))) {
+      for (const stem of grp) variants.add(stem);
+    }
+  }
+  return Array.from(variants).filter(v => v.length >= 2);
+}
+
+let catalogMemIndex = [];
+
+async function refreshCatalogIndex() {
+  const all = await prisma.catalog1CCache.findMany();
+  catalogMemIndex = all.map(item => ({
+    ...item,
+    normName: crossLangNorm(item.name),
+    artLower: (item.article || '').toLowerCase(),
+    bcStr: `${item.barcode || ''} ${item.barcodesJson || ''}`
+  }));
+  return catalogMemIndex;
+}
+
+// Fast bilingual multi-factor search across full Catalog1CCache (RU + UA)
 async function findCatalogMatches(query, { article = '', barcode = '', limit = 10 } = {}) {
   const cleanQ = String(query || '').trim();
   const cleanArt = String(article || '').trim();
   const cleanBc = String(barcode || '').trim();
 
   if (!cleanQ && !cleanArt && !cleanBc) return [];
-
-  const orConditions = [];
-  if (cleanBc) {
-    orConditions.push({ barcode: cleanBc });
-    orConditions.push({ barcodesJson: { contains: cleanBc } });
-  }
-  if (cleanArt) {
-    orConditions.push({ article: { contains: cleanArt, mode: 'insensitive' } });
-  }
-  if (cleanQ) {
-    if (/^\d{4,12}$/.test(cleanQ)) {
-      orConditions.push({ code1C: { contains: cleanQ } });
-      orConditions.push({ barcode: { contains: cleanQ } });
-      orConditions.push({ barcodesJson: { contains: cleanQ } });
-    }
-    orConditions.push({ article: { contains: cleanQ, mode: 'insensitive' } });
-    orConditions.push({ name: { contains: cleanQ, mode: 'insensitive' } });
-
-    const tokens = cleanQ
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}]+/gu, ' ')
-      .split(/\s+/)
-      .filter(t => t.length >= 2)
-      .slice(0, 6);
-
-    if (tokens.length >= 2) {
-      orConditions.push({
-        AND: tokens.slice(0, 3).map(t => ({ name: { contains: t, mode: 'insensitive' } }))
-      });
-    }
-    for (const t of tokens.slice(0, 4)) {
-      if (t.length >= 3) {
-        orConditions.push({ name: { contains: t, mode: 'insensitive' } });
-      }
-    }
+  if (catalogMemIndex.length === 0) {
+    await refreshCatalogIndex();
   }
 
-  if (orConditions.length === 0) return [];
+  const normQ = crossLangNorm(cleanQ);
+  const qTokens = normQ.split(' ').filter(t => t.length >= 2);
+  const expandedTokens = qTokens.map(t => expandTokenVariants(t));
+  const cleanQLower = cleanQ.toLowerCase();
+  const cleanArtLower = cleanArt.toLowerCase();
 
-  const candidates = await prisma.catalog1CCache.findMany({
-    where: { OR: orConditions },
-    take: 150
-  });
-
-  const qTokens = cleanQ
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, ' ')
-    .split(/\s+/)
-    .filter(t => t.length >= 2);
-
-  const scored = candidates.map(item => {
+  const scored = [];
+  for (const item of catalogMemIndex) {
     let score = 0;
     const reasons = [];
-    const nameLower = (item.name || '').toLowerCase();
-    const artLower = (item.article || '').toLowerCase();
 
-    if (cleanBc && (item.barcode === cleanBc || (item.barcodesJson && item.barcodesJson.includes(cleanBc)))) {
+    if (cleanBc && item.bcStr.includes(cleanBc)) {
       score += 100;
       reasons.push('Штрихкод');
     }
@@ -211,42 +250,51 @@ async function findCatalogMatches(query, { article = '', barcode = '', limit = 1
       score += 100;
       reasons.push('Код 1С');
     }
-    if (cleanArt && artLower === cleanArt.toLowerCase()) {
+    if (cleanArtLower && item.artLower === cleanArtLower) {
       score += 95;
       reasons.push('Точный артикул');
-    } else if (cleanArt && artLower.includes(cleanArt.toLowerCase())) {
+    } else if (cleanArtLower && item.artLower.includes(cleanArtLower)) {
       score += 65;
       reasons.push('Артикул');
     }
-    if (cleanQ && nameLower === cleanQ.toLowerCase()) {
+
+    if (cleanQ && item.name.toLowerCase() === cleanQLower) {
       score += 95;
       reasons.push('Точное название');
-    } else if (cleanQ && nameLower.includes(cleanQ.toLowerCase())) {
+    } else if (normQ && item.normName === normQ) {
+      score += 92;
+      reasons.push('Точное совпадение');
+    } else if (normQ && item.normName.includes(normQ)) {
       score += 75;
       reasons.push('Фраза в названии');
     }
 
-    if (qTokens.length > 0) {
+    if (expandedTokens.length > 0) {
       let matchedTokens = 0;
-      for (const t of qTokens) {
-        if (nameLower.includes(t) || artLower.includes(t)) matchedTokens++;
+      for (const variants of expandedTokens) {
+        if (variants.some(v => item.normName.includes(v) || item.artLower.includes(v))) {
+          matchedTokens++;
+        }
       }
       if (matchedTokens > 0) {
-        const ratio = matchedTokens / qTokens.length;
-        score += Math.round(ratio * 60);
-        if (!reasons.length) reasons.push(`Совпадение ${matchedTokens}/${qTokens.length} слов`);
+        const ratio = matchedTokens / expandedTokens.length;
+        score += Math.round(ratio * 65);
+        if (!reasons.length) reasons.push(`Совпадение ${matchedTokens}/${expandedTokens.length} слов (RU/UA)`);
       }
     }
 
-    return {
-      ...item,
-      matchScore: Math.min(100, score),
-      matchReason: reasons.join(' · ') || 'Похожий товар'
-    };
-  });
+    if (score >= 30) {
+      const { normName, artLower, bcStr, ...plainItem } = item;
+      scored.push({
+        ...plainItem,
+        matchScore: Math.min(100, score),
+        matchReason: reasons.join(' · ') || 'Похожий товар'
+      });
+    }
+  }
 
   scored.sort((a, b) => b.matchScore - a.matchScore);
-  return scored.filter(s => s.matchScore >= 25).slice(0, limit);
+  return scored.slice(0, limit);
 }
 
 // Health check
