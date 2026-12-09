@@ -1,6 +1,7 @@
 const cheerio = require('cheerio');
 const XLSX = require('xlsx');
 const pdfParse = require('pdf-parse');
+const Tesseract = require('tesseract.js');
 
 const KNOWN_BRANDS = [
   'SvetoCopy', 'Xerox', 'Zoom', 'HP', 'Canon', 'Samsung', 'Logitech',
@@ -442,11 +443,95 @@ async function searchWebForProduct(query) {
   }
 }
 
+async function parseImageBuffer(buffer, presets = []) {
+  const { data: { text } } = await Tesseract.recognize(buffer, 'ukr+rus+eng');
+  const lines = String(text || '')
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(l => l.length >= 4);
+
+  const items = [];
+  for (const line of lines) {
+    if (/^(рахунок|счет|постачальник|поставщик|ітого|итого|всього|всего|пдв|ндс|iban|єдрпоу|едрпоу|мфо|тел|дата)/i.test(line)) continue;
+    if (/\p{L}{3,}/u.test(line) || /\b\d{8,14}\b/.test(line)) {
+      const parsed = extractFromLine(line.replace(/^\d+[.)]\s*/, ''), presets);
+      if (parsed.name && parsed.name.length >= 3) {
+        items.push(parsed);
+      }
+    }
+    if (items.length >= 50) break;
+  }
+
+  return { rawText: text, items };
+}
+
+function buildExcelExportBuffer(products) {
+  const rows = products.map(p => ({
+    'Код 1С': p.code1C || '',
+    'Название': p.name || '',
+    'Полное наименование 1С': p.fullName1C || p.name || '',
+    'Бренд': p.brand || '',
+    'Артикул': p.article || '',
+    'Штрихкод': p.barcode || '',
+    'Ед. изм.': p.unit || 'шт',
+    'Доп. упаковка': p.packUnit || '',
+    'Кол-во в уп.': p.packQty ?? 1,
+    'Входящая цена': p.priceIn ?? '',
+    'НДС': p.vatRate || '20%',
+    'Папка / Группа 1С': p.category1C || '',
+    'Вид номенклатуры': p.nomenclatureType || 'Товар',
+    'УКТ ЗЕД': p.uktzed || '',
+    'ДК 021:2015': p.dk021 || '',
+    'Вес, кг': p.weightKg ?? '',
+    'Статус': p.status || 'draft'
+  }));
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet(rows);
+  XLSX.utils.book_append_sheet(wb, ws, 'Номенклатура');
+  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+}
+
+function escapeXml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function buildXml1C(products) {
+  const itemsXml = products.map(p => `  <Product>
+    <DraftId>${p.id}</DraftId>
+    <Code1C>${escapeXml(p.code1C || '')}</Code1C>
+    <Name>${escapeXml(p.name)}</Name>
+    <FullName1C>${escapeXml(p.fullName1C || p.name)}</FullName1C>
+    <Brand>${escapeXml(p.brand || '')}</Brand>
+    <Article>${escapeXml(p.article || '')}</Article>
+    <Barcode>${escapeXml(p.barcode || '')}</Barcode>
+    <Unit>${escapeXml(p.unit || 'шт')}</Unit>
+    <PackUnit>${escapeXml(p.packUnit || '')}</PackUnit>
+    <PackQty>${p.packQty ?? 1}</PackQty>
+    <PriceIn>${p.priceIn ?? ''}</PriceIn>
+    <VatRate>${escapeXml(p.vatRate || '20%')}</VatRate>
+    <Category1C>${escapeXml(p.category1C || '')}</Category1C>
+    <NomenclatureType>${escapeXml(p.nomenclatureType || 'Товар')}</NomenclatureType>
+    <UKTZED>${escapeXml(p.uktzed || '')}</UKTZED>
+    <DK021>${escapeXml(p.dk021 || '')}</DK021>
+    <WeightKg>${p.weightKg ?? ''}</WeightKg>
+    <Status>${escapeXml(p.status)}</Status>
+  </Product>`).join('\n');
+
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<NomenclatureImport generatedAt="${new Date().toISOString()}">\n${itemsXml}\n</NomenclatureImport>\n`;
+}
+
 module.exports = {
   extractFromLine,
   scrapeProductUrl,
   parseExcelBuffer,
   parsePdfBuffer,
+  parseImageBuffer,
+  buildExcelExportBuffer,
+  buildXml1C,
   enrichWithLLM,
   lookupBarcodeOnline,
   searchWebForProduct

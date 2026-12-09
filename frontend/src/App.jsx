@@ -76,7 +76,7 @@ const TRANSLATIONS = {
     confReview: 'Проверь',
     confLow: 'Уточнить',
     blockTitle: 'Создание заблокировано — найден дубль:',
-    uploadBtn: 'Загрузить счёт / прайс',
+    uploadBtn: 'Загрузить счёт / фото',
     uploadingBtn: 'Разбор файла...',
     batchTitle: 'Пакетный разбор счёта / прайса',
     batchSummary: 'Всего позиций:',
@@ -96,7 +96,10 @@ const TRANSLATIONS = {
     webSearchingBtn: 'Поиск...',
     webResultsTitle: 'Найдено в интернете (нажмите, чтобы подтянуть поля с сайта):',
     pullFromSite: 'Подтянуть с сайта',
-    sendAllDrafts: 'Все черновики в 1С'
+    sendAllDrafts: 'Все черновики в 1С',
+    packUnitLabel: 'Доп. упаковка (кратность)',
+    exportXlsx: 'Excel (.xlsx)',
+    exportXml: 'XML (1С)'
   },
   ua: {
     title: 'Створення товарів (1С)',
@@ -168,7 +171,7 @@ const TRANSLATIONS = {
     confReview: 'Перевір',
     confLow: 'Уточнити',
     blockTitle: 'Створення заблоковано — знайдено дубль:',
-    uploadBtn: 'Завантажити рахунок / прайс',
+    uploadBtn: 'Завантажити рахунок / фото',
     uploadingBtn: 'Розбір файлу...',
     batchTitle: 'Пакетний розбір рахунку / прайсу',
     batchSummary: 'Усього позицій:',
@@ -188,7 +191,10 @@ const TRANSLATIONS = {
     webSearchingBtn: 'Пошук...',
     webResultsTitle: 'Знайдено в інтернеті (натисніть, щоб підтягнути поля з сайту):',
     pullFromSite: 'Підтягнути з сайту',
-    sendAllDrafts: 'Усі чернетки в 1С'
+    sendAllDrafts: 'Усі чернетки в 1С',
+    packUnitLabel: 'Дод. упаковка (кратність)',
+    exportXlsx: 'Excel (.xlsx)',
+    exportXml: 'XML (1С)'
   }
 };
 
@@ -201,6 +207,7 @@ const EMPTY_FORM = {
   article: '',
   barcode: '',
   unit: 'шт',
+  packUnit: '',
   packQty: 1,
   priceIn: '',
   vatRate: '20%',
@@ -721,7 +728,7 @@ export default function App() {
           <input
             ref={fileInputRef}
             type="file"
-            accept=".xlsx,.xls,.csv,.pdf"
+            accept=".xlsx,.xls,.csv,.pdf,.png,.jpg,.jpeg,.webp"
             style={{ display: 'none' }}
             onChange={handleFileUpload}
           />
@@ -1014,6 +1021,11 @@ export default function App() {
               <label className="field-label"><span>{t.packQtyLabel}</span></label>
               <input className="input" type="number" value={form.packQty} onChange={e => setForm({ ...form, packQty: e.target.value })} />
             </div>
+
+            <div className="field">
+              <label className="field-label"><span>{t.packUnitLabel}</span></label>
+              <input className="input" value={form.packUnit || ''} onChange={e => setForm({ ...form, packUnit: e.target.value })} placeholder="коробка / ящик" />
+            </div>
           </div>
         </section>
 
@@ -1112,10 +1124,13 @@ export default function App() {
               <option value="ready_for_1c">{t.statusReady}</option>
               <option value="synced_1c">{t.statusSynced}</option>
             </select>
-            <button className="btn btn-sm" onClick={exportCsv}>
+            <a className="btn btn-sm" href={`/api/products/export/xlsx?status=${statusFilter}`} download style={{ textDecoration: 'none' }}>
               <FileSpreadsheet size={15} />
-              {t.exportCsv}
-            </button>
+              {t.exportXlsx}
+            </a>
+            <a className="btn btn-sm" href={`/api/products/export/xml?status=${statusFilter}`} download style={{ textDecoration: 'none' }}>
+              {t.exportXml}
+            </a>
             {products.some(p => p.status === 'draft') && (
               <button className="btn btn-success btn-sm" onClick={handleSendAllDrafts}>
                 <Send size={14} />

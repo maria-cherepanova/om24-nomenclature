@@ -9,7 +9,11 @@ const fs = require('fs');
 const multer = require('multer');
 const { Pool } = require('pg');
 const { PrismaClient } = require('@prisma/client');
-const { extractFromLine, scrapeProductUrl, parseExcelBuffer, parsePdfBuffer, enrichWithLLM, lookupBarcodeOnline, searchWebForProduct } = require('./parser');
+const {
+  extractFromLine, scrapeProductUrl, parseExcelBuffer, parsePdfBuffer,
+  parseImageBuffer, buildExcelExportBuffer, buildXml1C,
+  enrichWithLLM, lookupBarcodeOnline, searchWebForProduct
+} = require('./parser');
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -482,8 +486,11 @@ app.post('/api/products/parse-batch', upload.single('file'), async (req, res) =>
         parsedItems = parseExcelBuffer(req.file.buffer, presets);
       } else if (ext === '.pdf') {
         parsedItems = await parsePdfBuffer(req.file.buffer, presets);
+      } else if (['.png', '.jpg', '.jpeg', '.webp'].includes(ext)) {
+        const ocr = await parseImageBuffer(req.file.buffer, presets);
+        parsedItems = ocr.items;
       } else {
-        return res.status(400).json({ error: `Неподдерживаемый формат файла: ${ext}. Разрешены .xlsx, .xls, .csv, .pdf` });
+        return res.status(400).json({ error: `Неподдерживаемый формат файла: ${ext}. Разрешены .xlsx, .xls, .csv, .pdf, .png, .jpg, .webp` });
       }
     } else if (req.body?.text) {
       const lines = String(req.body.text).split(/\r?\n/).map(l => l.trim()).filter(l => l.length >= 4);
@@ -552,6 +559,7 @@ app.post('/api/products/batch', async (req, res) => {
           article: data.article ? String(data.article).trim() : null,
           barcode: data.barcode ? String(data.barcode).trim() : null,
           unit: data.unit || 'шт',
+          packUnit: data.packUnit || null,
           packQty: data.packQty ? parseFloat(data.packQty) : 1,
           priceIn: data.priceIn ? parseFloat(data.priceIn) : null,
           vatRate: data.vatRate || '20%',
@@ -571,6 +579,35 @@ app.post('/api/products/batch', async (req, res) => {
     }
 
     res.status(201).json({ createdCount: created.length, skippedCount: skipped.length, created, skipped });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Export products to Excel (.xlsx) or XML (1C)
+app.get('/api/products/export/xlsx', async (req, res) => {
+  try {
+    const where = req.query.status && req.query.status !== 'all' ? { status: req.query.status } : {};
+    const items = await prisma.productDraft.findMany({ where, orderBy: { createdAt: 'desc' } });
+    const buf = buildExcelExportBuffer(items);
+    const fname = `nomenclature_${new Date().toISOString().slice(0, 10)}.xlsx`;
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${fname}"`);
+    res.send(buf);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/products/export/xml', async (req, res) => {
+  try {
+    const where = req.query.status && req.query.status !== 'all' ? { status: req.query.status } : {};
+    const items = await prisma.productDraft.findMany({ where, orderBy: { createdAt: 'desc' } });
+    const xml = buildXml1C(items);
+    const fname = `nomenclature_1c_${new Date().toISOString().slice(0, 10)}.xml`;
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${fname}"`);
+    res.send(xml);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
