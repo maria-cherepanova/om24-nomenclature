@@ -10,6 +10,27 @@ const KNOWN_BRANDS = [
   'Dolphin', 'Gala', 'Fairy', 'Domestos', 'Cif', 'Selpak', 'Ruta', 'Zewa'
 ];
 
+function extractAttributes(text) {
+  const raw = String(text || '');
+  const attrs = [];
+  const fmt = raw.match(/\b(A[3-6]|А[3-6])\b/i);
+  if (fmt) attrs.push({ label: 'Формат', value: fmt[1].toUpperCase().replace('А', 'A') });
+
+  const dens = raw.match(/(\d{2,3}\s*(?:г\/м[²2]?|гр\/м[²2]?|мкм))/i);
+  if (dens) attrs.push({ label: 'Плотность', value: dens[1] });
+
+  const vol = raw.match(/\b(\d+(?:[.,]\d+)?\s*(?:мл|л|г|кг|арк|лист|шт))\b/i);
+  if (vol) attrs.push({ label: 'Фасовка/Объём', value: vol[1] });
+
+  const size = raw.match(/\b(XS|S|M|L|XL|XXL)\b|\b(\d{2,3}\s*[xх*]\s*\d{2,3}(?:\s*[xх*]\s*\d{1,3})?)\b/i);
+  if (size) attrs.push({ label: 'Размер', value: (size[1] || size[2]).toUpperCase() });
+
+  const color = raw.match(/\b(чорн\w*|черн\w*|біл\w*|бел\w*|син\w*|червон\w*|красн\w*|зелен\w*|жовт\w*|желт\w*|прозор\w*|прозрач\w*|сір\w*|сер\w*)\b/i);
+  if (color) attrs.push({ label: 'Цвет', value: color[1].toLowerCase() });
+
+  return attrs;
+}
+
 function extractFromLine(raw, presets = []) {
   const text = String(raw || '').trim();
   const lower = text.toLowerCase();
@@ -41,6 +62,7 @@ function extractFromLine(raw, presets = []) {
   let cleanName = text
     .replace(/https?:\/\/\S+/g, '')
     .replace(/(\d+(?:[.,]\d{1,2})?)\s*(?:грн|uah|₴)/gi, '')
+    .replace(/\b(акція|акция|хіт|хит|знижка|скидка|купить|купити|топ продаж|суперціна)\b/gi, '')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -75,6 +97,7 @@ function extractFromLine(raw, presets = []) {
     nomenclatureType: matchedPreset?.nomenclatureType || 'Товар',
     uktzed: matchedPreset?.uktzed || '',
     dk021: matchedPreset?.dk021 || '',
+    attributes: extractAttributes(formattedName || text),
     matchedPreset
   };
 }
@@ -335,10 +358,96 @@ async function parsePdfBuffer(buffer, presets = []) {
   return items;
 }
 
+// Lookup product metadata by EAN barcode via public catalogs (OpenFoodFacts / UPCitemdb)
+async function lookupBarcodeOnline(ean) {
+  const clean = String(ean || '').trim();
+  if (!/^\d{8,14}$/.test(clean)) return null;
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 4000);
+    const resp = await fetch(`https://world.openfoodfacts.org/api/v0/product/${clean}.json`, { signal: ctrl.signal });
+    clearTimeout(t);
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data?.status === 1 && data.product?.product_name) {
+        return {
+          name: data.product.product_name_uk || data.product.product_name_ru || data.product.product_name,
+          brand: data.product.brands || '',
+          imageUrl: data.product.image_front_small_url || data.product.image_url || '',
+          weightKg: data.product.product_quantity ? parseFloat(data.product.product_quantity) / 1000 : null
+        };
+      }
+    }
+  } catch (_) {}
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 4000);
+    const resp = await fetch(`https://api.upcitemdb.com/prod/trial/lookup?upc=${clean}`, { signal: ctrl.signal });
+    clearTimeout(t);
+    if (resp.ok) {
+      const data = await resp.json();
+      const first = data?.items?.[0];
+      if (first?.title) {
+        return {
+          name: first.title,
+          brand: first.brand || '',
+          imageUrl: first.images?.[0] || '',
+          weightKg: null
+        };
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+// Web search via DuckDuckGo HTML so managers can find products right inside CRM
+async function searchWebForProduct(query) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 7000);
+    const resp = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`, {
+      signal: ctrl.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'uk-UA,uk;q=0.9,ru;q=0.8'
+      }
+    });
+    clearTimeout(t);
+    if (!resp.ok) return [];
+    const html = await resp.text();
+    const $ = cheerio.load(html);
+    const results = [];
+    $('.result').each((_, el) => {
+      const linkEl = $(el).find('a.result__a').first();
+      let href = linkEl.attr('href') || '';
+      const title = linkEl.text().trim();
+      const snippet = $(el).find('.result__snippet').text().trim();
+      if (href.includes('uddg=')) {
+        try {
+          const u = new URL('https:' + href);
+          href = decodeURIComponent(u.searchParams.get('uddg') || href);
+        } catch (_) {}
+      }
+      if (title && href.startsWith('http')) {
+        let domain = '';
+        try { domain = new URL(href).hostname.replace(/^www\./, ''); } catch (_) {}
+        results.push({ title, url: href, domain, snippet });
+      }
+    });
+    return results.slice(0, 6);
+  } catch (_) {
+    return [];
+  }
+}
+
 module.exports = {
   extractFromLine,
   scrapeProductUrl,
   parseExcelBuffer,
   parsePdfBuffer,
-  enrichWithLLM
+  enrichWithLLM,
+  lookupBarcodeOnline,
+  searchWebForProduct
 };

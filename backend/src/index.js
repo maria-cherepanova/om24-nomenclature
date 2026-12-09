@@ -9,7 +9,7 @@ const fs = require('fs');
 const multer = require('multer');
 const { Pool } = require('pg');
 const { PrismaClient } = require('@prisma/client');
-const { extractFromLine, scrapeProductUrl, parseExcelBuffer, parsePdfBuffer, enrichWithLLM } = require('./parser');
+const { extractFromLine, scrapeProductUrl, parseExcelBuffer, parsePdfBuffer, enrichWithLLM, lookupBarcodeOnline, searchWebForProduct } = require('./parser');
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -398,10 +398,15 @@ app.post('/api/products/smart-extract', async (req, res) => {
     if (detectedType === 'url') {
       parsed = await scrapeProductUrl(raw, presets);
     } else if (detectedType === 'barcode') {
+      const online = await lookupBarcodeOnline(raw);
+      const baseName = online?.name || `Товар по штрихкоду ${raw}`;
       parsed = {
-        ...extractFromLine(raw, presets),
-        name: `Товар по штрихкоду ${raw}`,
-        fullName1C: `Товар по штрихкоду ${raw}`,
+        ...extractFromLine(baseName, presets),
+        name: baseName,
+        fullName1C: [baseName, online?.brand].filter(Boolean).join(' '),
+        brand: online?.brand || '',
+        imageUrl: online?.imageUrl || '',
+        weightKg: online?.weightKg ?? null,
         barcode: raw
       };
     } else {
@@ -438,6 +443,7 @@ app.post('/api/products/smart-extract', async (req, res) => {
       imageUrl: parsed.imageUrl || '',
       description: parsed.description || '',
       scrapeStatus: parsed.scrapeStatus || null,
+      attributes: parsed.attributes || [],
       duplicateMatch: duplicate,
       duplicateMatches,
       confidence: {
@@ -447,6 +453,18 @@ app.post('/api/products/smart-extract', async (req, res) => {
         unit: 'high'
       }
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Web search endpoint (find product pages right inside CRM)
+app.post('/api/products/web-search', async (req, res) => {
+  try {
+    const q = String(req.body?.query || '').trim();
+    if (!q) return res.status(400).json({ error: 'Пустой поисковый запрос' });
+    const results = await searchWebForProduct(q);
+    res.json({ results });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -850,7 +868,43 @@ app.get('/api/presets', async (req, res) => {
   }
 });
 
-// 1C integration endpoints (ready for 1C pull-sync)
+// 1C integration endpoints (ready for 1C pull-sync & full catalog push)
+app.post('/api/1c/sync-catalog', async (req, res) => {
+  try {
+    const secret = process.env.ONE_C_SECRET || process.env.SYSTEM_API_SECRET;
+    const hdr = req.headers['x-1c-token'] || req.headers['x-api-key'];
+    if (secret && hdr && hdr !== secret) {
+      return res.status(403).json({ error: 'Invalid 1C token' });
+    }
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (!items.length) return res.status(400).json({ error: 'Empty items array' });
+
+    const mapped = items.map(r => ({
+      code1C: String(r.code1C || r.code || '').trim(),
+      name: String(r.name || '').trim(),
+      article: r.article ? String(r.article).trim() : null,
+      barcode: r.barcode ? String(r.barcode).trim() : null,
+      barcodesJson: Array.isArray(r.barcodes) ? JSON.stringify(r.barcodes) : null,
+      unit: r.unit ? String(r.unit).trim() : null,
+      category: r.category ? String(r.category).trim() : null,
+      assortimentType: r.assortimentType ? String(r.assortimentType).trim() : null,
+      vatRate: r.vatRate ? String(r.vatRate).trim() : null,
+      uktzed: r.uktzed ? String(r.uktzed).trim() : null
+    })).filter(x => x.code1C && x.name);
+
+    await prisma.$transaction(async (tx) => {
+      await tx.catalog1CCache.deleteMany({});
+      for (let i = 0; i < mapped.length; i += 1000) {
+        await tx.catalog1CCache.createMany({ data: mapped.slice(i, i + 1000), skipDuplicates: true });
+      }
+    });
+    await refreshCatalogIndex();
+    res.json({ ok: true, syncedCount: mapped.length });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/1c/pending', async (req, res) => {
   try {
     const items = await prisma.productDraft.findMany({

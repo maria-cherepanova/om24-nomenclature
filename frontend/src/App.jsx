@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Sparkles, PackagePlus, Search, AlertTriangle, CheckCircle2,
   Trash2, Send, ChevronDown, ChevronUp, FileSpreadsheet,
-  RefreshCw, Database, Copy, Upload, X, Pencil, ListPlus
+  RefreshCw, Database, Copy, Upload, X, Pencil, ListPlus, Globe
 } from 'lucide-react';
 
 const TRANSLATIONS = {
@@ -91,7 +91,12 @@ const TRANSLATIONS = {
     pasteParseBtn: 'Разобрать список',
     editingLabel: 'Редактирование карточки #',
     cancelEdit: 'Отмена',
-    saveChanges: 'Сохранить изменения'
+    saveChanges: 'Сохранить изменения',
+    webSearchBtn: 'Найти в интернете',
+    webSearchingBtn: 'Поиск...',
+    webResultsTitle: 'Найдено в интернете (нажмите, чтобы подтянуть поля с сайта):',
+    pullFromSite: 'Подтянуть с сайта',
+    sendAllDrafts: 'Все черновики в 1С'
   },
   ua: {
     title: 'Створення товарів (1С)',
@@ -178,7 +183,12 @@ const TRANSLATIONS = {
     pasteParseBtn: 'Розібрати список',
     editingLabel: 'Редагування картки #',
     cancelEdit: 'Скасувати',
-    saveChanges: 'Зберегти зміни'
+    saveChanges: 'Зберегти зміни',
+    webSearchBtn: 'Знайти в інтернеті',
+    webSearchingBtn: 'Пошук...',
+    webResultsTitle: 'Знайдено в інтернеті (натисніть, щоб підтягнути поля з сайту):',
+    pullFromSite: 'Підтягнути з сайту',
+    sendAllDrafts: 'Усі чернетки в 1С'
   }
 };
 
@@ -246,6 +256,9 @@ export default function App() {
   const [pasteMode, setPasteMode] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [editingId, setEditingId] = useState(null);
+  const [webResults, setWebResults] = useState([]);
+  const [webSearching, setWebSearching] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
   const fileInputRef = useRef(null);
 
   const t = TRANSLATIONS[language] || TRANSLATIONS.ru;
@@ -519,6 +532,11 @@ export default function App() {
   const handleFileUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    await processUploadedFile(file);
+    e.target.value = '';
+  };
+
+  const processUploadedFile = async (file) => {
     setUploadingBatch(true);
     try {
       const fd = new FormData();
@@ -535,8 +553,38 @@ export default function App() {
       }
     } finally {
       setUploadingBatch(false);
-      e.target.value = '';
     }
+  };
+
+  const handleWebSearch = async () => {
+    const q = (smartInput || form.name || '').trim();
+    if (!q) return;
+    setWebSearching(true);
+    try {
+      const res = await fetch('/api/products/web-search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: q })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setWebResults(data.results || []);
+      }
+    } finally {
+      setWebSearching(false);
+    }
+  };
+
+  const handleSendAllDrafts = async () => {
+    const drafts = products.filter(p => p.status === 'draft');
+    for (const d of drafts) {
+      await fetch(`/api/products/${d.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'ready_for_1c' })
+      });
+    }
+    loadProducts();
   };
 
   const handleBatchSave = async () => {
@@ -634,8 +682,19 @@ export default function App() {
         </div>
       </header>
 
-      {/* Smart Input */}
-      <section className="card smart-box">
+      {/* Smart Input (with Drag & Drop) */}
+      <section
+        className="card smart-box"
+        style={dragActive ? { borderStyle: 'dashed', boxShadow: '0 0 0 3px rgba(37,99,235,0.2)' } : undefined}
+        onDragOver={(e) => { e.preventDefault(); setDragActive(true); }}
+        onDragLeave={() => setDragActive(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragActive(false);
+          const f = e.dataTransfer?.files?.[0];
+          if (f) processUploadedFile(f);
+        }}
+      >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 15 }}>
             <Sparkles size={18} color="var(--primary)" />
@@ -654,6 +713,10 @@ export default function App() {
           <button className="btn btn-primary" onClick={() => handleSmartExtract()} disabled={extracting}>
             <Sparkles size={16} />
             {extracting ? t.extractingBtn : t.extractBtn}
+          </button>
+          <button className="btn" onClick={handleWebSearch} disabled={webSearching || (!smartInput.trim() && !form.name.trim())}>
+            <Globe size={16} />
+            {webSearching ? t.webSearchingBtn : t.webSearchBtn}
           </button>
           <input
             ref={fileInputRef}
@@ -702,6 +765,34 @@ export default function App() {
           ))}
         </div>
       </section>
+
+      {/* Web Search Results Panel */}
+      {webResults.length > 0 && (
+        <section className="card" style={{ border: '1px solid var(--primary)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+            <strong style={{ fontSize: 14, display: 'flex', alignItems: 'center', gap: 7 }}>
+              <Globe size={16} color="var(--primary)" />
+              {t.webResultsTitle}
+            </strong>
+            <button className="btn btn-sm" onClick={() => setWebResults([])}><X size={14} /></button>
+          </div>
+          <div style={{ display: 'grid', gap: 8 }}>
+            {webResults.map((r, i) => (
+              <div key={i} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '8px 12px', borderRadius: 8, background: 'var(--surface-alt)', border: '1px solid var(--border)' }}>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 600, fontSize: 13.5 }}>{r.title}</div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    <strong>{r.domain}</strong> · {r.snippet}
+                  </div>
+                </div>
+                <button className="btn btn-primary btn-sm" onClick={() => { setSmartInput(r.url); setWebResults([]); handleSmartExtract(r.url); }}>
+                  {t.pullFromSite}
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Batch Upload Preview Panel */}
       {batchResult && (
@@ -877,6 +968,13 @@ export default function App() {
                   <strong>{form.fullName1C}</strong>
                 </div>
               )}
+              {form.attributes?.length > 0 && (
+                <div className="chips" style={{ marginTop: 6 }}>
+                  {form.attributes.map((a, i) => (
+                    <span key={i} className="badge badge-neutral">{a.label}: <strong>{a.value}</strong></span>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="field">
@@ -1018,6 +1116,12 @@ export default function App() {
               <FileSpreadsheet size={15} />
               {t.exportCsv}
             </button>
+            {products.some(p => p.status === 'draft') && (
+              <button className="btn btn-success btn-sm" onClick={handleSendAllDrafts}>
+                <Send size={14} />
+                {t.sendAllDrafts}
+              </button>
+            )}
           </div>
         </div>
 
