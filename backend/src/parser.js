@@ -226,6 +226,37 @@ async function scrapeProductUrl(url, presets = []) {
   };
 }
 
+async function callGeminiWithFallback(geminiKey, contents, responseMimeType = 'application/json') {
+  const models = [
+    process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite-preview',
+    'gemini-flash-lite-latest',
+    'gemini-3-flash-preview',
+    'gemini-flash-latest'
+  ];
+  for (const model of [...new Set(models)]) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10000);
+      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`, {
+        method: 'POST',
+        signal: ctrl.signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents,
+          generationConfig: { temperature: 0.1, responseMimeType }
+        })
+      });
+      clearTimeout(timer);
+      if (resp.ok) {
+        const d = await resp.json();
+        const txt = d.candidates?.[0]?.content?.parts?.[0]?.text || '';
+        if (txt) return txt;
+      }
+    } catch (_) {}
+  }
+  return '';
+}
+
 // Optional LLM enrichment when GEMINI_API_KEY or OPENAI_API_KEY is configured
 async function enrichWithLLM(rawInput, parsed, presets = []) {
   const geminiKey = process.env.GEMINI_API_KEY;
@@ -242,19 +273,7 @@ async function enrichWithLLM(rawInput, parsed, presets = []) {
   try {
     let jsonText = '';
     if (geminiKey) {
-      const model = process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite-preview';
-      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.1, responseMimeType: 'application/json' }
-        })
-      });
-      if (resp.ok) {
-        const d = await resp.json();
-        jsonText = d.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      }
+      jsonText = await callGeminiWithFallback(geminiKey, [{ parts: [{ text: prompt }] }]);
     } else if (openaiKey) {
       const resp = await fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
@@ -454,25 +473,15 @@ async function parseImageBuffer(buffer, presets = [], mimeType = 'image/jpeg') {
   const geminiKey = process.env.GEMINI_API_KEY;
   if (geminiKey) {
     try {
-      const model = process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite-preview';
       const categories = presets.map(p => p.category1C).join('; ');
-      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{
-            parts: [
-              { inlineData: { mimeType, data: buffer.toString('base64') } },
-              { text: `Извлеки все товары с фото/этикетки/накладной для 1С. Доступные группы: [${categories}]. Верни строго JSON-массив: [{"name":"","fullName1C":"","brand":"","article":"","barcode":"","unit":"шт|пач|уп|рул|кор|л|кг","packQty":1,"priceIn":null,"category1C":"","uktzed":"","dk021":""}].` }
-            ]
-          }],
-          generationConfig: { temperature: 0.1, responseMimeType: 'application/json' }
-        })
-      });
-      if (resp.ok) {
-        const d = await resp.json();
-        const txt = (d.candidates?.[0]?.content?.parts?.[0]?.text || '').replace(/```json|```/g, '').trim();
-        const arr = JSON.parse(txt);
+      const txt = await callGeminiWithFallback(geminiKey, [{
+        parts: [
+          { inlineData: { mimeType, data: buffer.toString('base64') } },
+          { text: `Извлеки все товары с фото/этикетки/накладной для 1С. Доступные группы: [${categories}]. Верни строго JSON-массив: [{"name":"","fullName1C":"","brand":"","article":"","barcode":"","unit":"шт|пач|уп|рул|кор|л|кг","packQty":1,"priceIn":null,"category1C":"","uktzed":"","dk021":""}].` }
+        ]
+      }]);
+      if (txt) {
+        const arr = JSON.parse(txt.replace(/```json|```/g, '').trim());
         if (Array.isArray(arr) && arr.length > 0) {
           return {
             rawText: 'Gemini Vision',
