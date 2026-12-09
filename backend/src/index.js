@@ -9,7 +9,7 @@ const fs = require('fs');
 const multer = require('multer');
 const { Pool } = require('pg');
 const { PrismaClient } = require('@prisma/client');
-const { extractFromLine, scrapeProductUrl, parseExcelBuffer, parsePdfBuffer } = require('./parser');
+const { extractFromLine, scrapeProductUrl, parseExcelBuffer, parsePdfBuffer, enrichWithLLM } = require('./parser');
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -117,20 +117,29 @@ async function syncFromOfficemanager() {
 }
 
 // Seed initial presets & run initial OM sync
+const DEFAULT_PRESETS = [
+  { keywords: 'папір,бумага,а4,а3,svetocopy,zoom,xerox,блокнот,зошит,тетрад,стікер,стикер', category1C: 'Канцтовары / Бумага и бумажная продукция', nomenclatureType: 'Товар', defaultUnit: 'пач', vatRate: '20%', uktzed: '4802 56 20 00', dk021: '30197630-1' },
+  { keywords: 'ручка,маркер,олівець,карандаш,степлер,скріпки,скрепки,папка,файл,клей,ножиці,ножницы,реєстратор', category1C: 'Канцтовары / Офисные принадлежности', nomenclatureType: 'Товар', defaultUnit: 'шт', vatRate: '20%', uktzed: '9608 10 10 00', dk021: '30192000-1' },
+  { keywords: 'скотч,стрейч,стрічка,лента,плівка,пленка,пломба,шпагат,коробка,гофроящик', category1C: 'Упаковочные материалы', nomenclatureType: 'Товар', defaultUnit: 'рул', vatRate: '20%', uktzed: '3919 10 80 00', dk021: '44423000-1' },
+  { keywords: 'рукавички,перчатки,нітрилові,нитриловые,латекс,маска,бахіли,спецодяг,респіратор,жилет', category1C: 'Хозтовары / СИЗ и спецодежда', nomenclatureType: 'Товар', defaultUnit: 'уп', vatRate: '20%', uktzed: '4015 19 00 00', dk021: '18140000-2' },
+  { keywords: 'мило,мыло,антисептик,дезінф,дезинф,засіб,средство,порошок,гель,доместос,domestos,fairy,cif', category1C: 'Хозтовары / Бытовая химия и дезинфекция', nomenclatureType: 'Товар', defaultUnit: 'шт', vatRate: '20%', uktzed: '3402 50 00 00', dk021: '39830000-9' },
+  { keywords: 'серветки,салфетки,рушники,полотенца,туалетний,туалетная,паперові,бумажные', category1C: 'Хозтовары / Бумажная гигиена', nomenclatureType: 'Товар', defaultUnit: 'уп', vatRate: '20%', uktzed: '4818 20 10 00', dk021: '33760000-5' },
+  { keywords: 'пакет,пакети,мішок,мешок,мішки,мешки,сміття,мусор,відро,ведро,швабра,щітка,щетка,губка', category1C: 'Хозтовары / Инвентарь и пакеты для мусора', nomenclatureType: 'Товар', defaultUnit: 'рул', vatRate: '20%', uktzed: '3923 21 00 00', dk021: '19640000-4' },
+  { keywords: 'стакан,склянка,тарілка,тарелка,виделка,вилка,ложка,одноразов,контейнер,ланчбокс', category1C: 'Хозтовары / Одноразовая посуда', nomenclatureType: 'Товар', defaultUnit: 'уп', vatRate: '20%', uktzed: '3924 10 00 90', dk021: '39222100-5' },
+  { keywords: 'кава,кофе,чай,вода,цукор,сахар,печиво,печенье,вершки,сливки', category1C: 'Продукты / Напитки и кофе', nomenclatureType: 'Товар', defaultUnit: 'уп', vatRate: '20%', uktzed: '0901 21 00 00', dk021: '15860000-4' },
+  { keywords: 'картридж,тонер,барабан,чорнила,чернила,стрічка друк', category1C: 'IT и Оргтехника / Расходные материалы', nomenclatureType: 'Товар', defaultUnit: 'шт', vatRate: '20%', uktzed: '8443 99 90 00', dk021: '30125100-2' },
+  { keywords: 'ноутбук,монітор,монитор,миша,мышь,клавіатура,клавиатура,кабель,hdmi,usb,флешка,принтер,роутер', category1C: 'IT и Оргтехника', nomenclatureType: 'Товар', defaultUnit: 'шт', vatRate: '20%', uktzed: '8471 60 60 00', dk021: '30230000-0' },
+  { keywords: 'батарейк,акумулятор,лампа,лампочка,світильник,подовжувач,удлинитель,розетка', category1C: 'Электрика и освещение', nomenclatureType: 'Товар', defaultUnit: 'шт', vatRate: '20%', uktzed: '8506 10 11 00', dk021: '31400000-0' },
+  { keywords: 'крісло,кресло,стілець,стул,стіл,стол,шафа,шкаф,сейф,тумба', category1C: 'Мебель и сейфы', nomenclatureType: 'Товар', defaultUnit: 'шт', vatRate: '20%', uktzed: '9401 31 00 00', dk021: '39110000-6' }
+];
+
 async function seedDefaults() {
   try {
-    const presetCount = await prisma.categoryPreset.count();
-    if (presetCount === 0) {
-      await prisma.categoryPreset.createMany({
-        data: [
-          { keywords: 'папір,бумага,а4,а3,svetocopy,zoom,xerox,блокнот,зошит', category1C: 'Канцтовары / Бумага и бумажная продукция', nomenclatureType: 'Товар', defaultUnit: 'пач', vatRate: '20%', uktzed: '4802 56 20 00', dk021: '30197630-1' },
-          { keywords: 'ручка,маркер,олівець,карандаш,степлер,скріпки,папка,файл,скотч', category1C: 'Канцтовары / Офисные принадлежности', nomenclatureType: 'Товар', defaultUnit: 'шт', vatRate: '20%', uktzed: '9608 10 10 00', dk021: '30192000-1' },
-          { keywords: 'рукавички,перчатки,нітрилові,нитриловые,маска,бахіли,спецодяг', category1C: 'Хозтовары / СИЗ и спецодежда', nomenclatureType: 'Товар', defaultUnit: 'уп', vatRate: '20%', uktzed: '4015 19 00 00', dk021: '18140000-2' },
-          { keywords: 'мило,мыло,антисептик,серветки,салфетки,пакет,мішок,сміття,засіб,порошок', category1C: 'Хозтовары / Бытовая химия и гигиена', nomenclatureType: 'Товар', defaultUnit: 'шт', vatRate: '20%', uktzed: '3402 50 00 00', dk021: '39830000-9' },
-          { keywords: 'кава,кофе,чай,вода,цукор,сахар,печиво', category1C: 'Продукты / Напитки и кофе', nomenclatureType: 'Товар', defaultUnit: 'уп', vatRate: '20%', uktzed: '0901 21 00 00', dk021: '15860000-4' },
-          { keywords: 'ноутбук,монітор,миша,клавіатура,кабель,hdmi,usb,флешка,картридж,тонер', category1C: 'IT и Оргтехника', nomenclatureType: 'Товар', defaultUnit: 'шт', vatRate: '20%', uktzed: '8471 60 60 00', dk021: '30230000-0' }
-        ]
-      });
+    const existing = await prisma.categoryPreset.findMany();
+    const existingCats = new Set(existing.map(e => e.category1C));
+    const toAdd = DEFAULT_PRESETS.filter(p => !existingCats.has(p.category1C));
+    if (toAdd.length > 0) {
+      await prisma.categoryPreset.createMany({ data: toAdd });
     }
 
     if (process.env.OM_DATABASE_URL) {
@@ -398,6 +407,8 @@ app.post('/api/products/smart-extract', async (req, res) => {
     } else {
       parsed = extractFromLine(raw, presets);
     }
+
+    parsed = await enrichWithLLM(raw, parsed, presets);
 
     // Search full 1C cache for duplicates
     const duplicateMatches = await findCatalogMatches(parsed.name, {

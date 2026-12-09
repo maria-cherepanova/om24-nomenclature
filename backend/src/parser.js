@@ -202,6 +202,63 @@ async function scrapeProductUrl(url, presets = []) {
   };
 }
 
+// Optional LLM enrichment when GEMINI_API_KEY or OPENAI_API_KEY is configured
+async function enrichWithLLM(rawInput, parsed, presets = []) {
+  const geminiKey = process.env.GEMINI_API_KEY;
+  const openaiKey = process.env.OPENAI_API_KEY;
+  if (!geminiKey && !openaiKey) return parsed;
+
+  const categories = presets.map(p => p.category1C).join('; ');
+  const prompt = `Ты ассистент по номенклатуре 1С (Украина). Извлеки/дополни поля товара из ввода: "${rawInput}".
+Доступные группы 1С: [${categories}].
+Верни строго JSON без markdown: {"name":"","fullName1C":"","brand":"","article":"","barcode":"","unit":"шт|пач|уп|рул|кор|л|кг","packQty":1,"category1C":"","uktzed":"","dk021":"","weightKg":null}.`;
+
+  try {
+    let jsonText = '';
+    if (geminiKey) {
+      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${geminiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
+      });
+      if (resp.ok) {
+        const d = await resp.json();
+        jsonText = d.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      }
+    } else if (openaiKey) {
+      const resp = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${openaiKey}` },
+        body: JSON.stringify({ model: 'gpt-4o-mini', messages: [{ role: 'user', content: prompt }], temperature: 0.1 })
+      });
+      if (resp.ok) {
+        const d = await resp.json();
+        jsonText = d.choices?.[0]?.message?.content || '';
+      }
+    }
+    const clean = jsonText.replace(/```json|```/g, '').trim();
+    if (clean.startsWith('{')) {
+      const ai = JSON.parse(clean);
+      return {
+        ...parsed,
+        name: ai.name || parsed.name,
+        fullName1C: ai.fullName1C || parsed.fullName1C,
+        brand: ai.brand || parsed.brand,
+        article: ai.article || parsed.article,
+        barcode: ai.barcode || parsed.barcode,
+        unit: ai.unit || parsed.unit,
+        packQty: ai.packQty || parsed.packQty,
+        category1C: ai.category1C || parsed.category1C,
+        uktzed: ai.uktzed || parsed.uktzed,
+        dk021: ai.dk021 || parsed.dk021,
+        weightKg: ai.weightKg ?? parsed.weightKg,
+        aiEnriched: true
+      };
+    }
+  } catch (_) {}
+  return parsed;
+}
+
 function parseExcelBuffer(buffer, presets = []) {
   const wb = XLSX.read(buffer, { type: 'buffer' });
   const sheetName = wb.SheetNames[0];
@@ -282,5 +339,6 @@ module.exports = {
   extractFromLine,
   scrapeProductUrl,
   parseExcelBuffer,
-  parsePdfBuffer
+  parsePdfBuffer,
+  enrichWithLLM
 };

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Sparkles, PackagePlus, Search, AlertTriangle, CheckCircle2,
   Trash2, Send, ChevronDown, ChevronUp, FileSpreadsheet,
-  RefreshCw, Database, Copy, Upload, X
+  RefreshCw, Database, Copy, Upload, X, Pencil, ListPlus
 } from 'lucide-react';
 
 const TRANSLATIONS = {
@@ -85,7 +85,13 @@ const TRANSLATIONS = {
     batchCreateBtn: 'Создать выбранные',
     batchClose: 'Закрыть',
     batchBadgeNew: 'Новый',
-    batchBadgeDup: 'Дубль'
+    batchBadgeDup: 'Дубль',
+    pasteListBtn: 'Вставить списком',
+    pasteListPh: 'Вставьте несколько строк товаров из Excel, Viber или письма (каждый товар с новой строки)...',
+    pasteParseBtn: 'Разобрать список',
+    editingLabel: 'Редактирование карточки #',
+    cancelEdit: 'Отмена',
+    saveChanges: 'Сохранить изменения'
   },
   ua: {
     title: 'Створення товарів (1С)',
@@ -166,7 +172,13 @@ const TRANSLATIONS = {
     batchCreateBtn: 'Створити обрані',
     batchClose: 'Закрити',
     batchBadgeNew: 'Новий',
-    batchBadgeDup: 'Дубль'
+    batchBadgeDup: 'Дубль',
+    pasteListBtn: 'Вставити списком',
+    pasteListPh: 'Вставте кілька рядків товарів з Excel, Viber або листа (кожен товар з нового рядка)...',
+    pasteParseBtn: 'Розібрати список',
+    editingLabel: 'Редагування картки #',
+    cancelEdit: 'Скасувати',
+    saveChanges: 'Зберегти зміни'
   }
 };
 
@@ -231,6 +243,9 @@ export default function App() {
   const [batchResult, setBatchResult] = useState(null);
   const [selectedBatchIdx, setSelectedBatchIdx] = useState(new Set());
   const [uploadingBatch, setUploadingBatch] = useState(false);
+  const [pasteMode, setPasteMode] = useState(false);
+  const [pasteText, setPasteText] = useState('');
+  const [editingId, setEditingId] = useState(null);
   const fileInputRef = useRef(null);
 
   const t = TRANSLATIONS[language] || TRANSLATIONS.ru;
@@ -309,7 +324,8 @@ export default function App() {
             name: form.name,
             fullName1C: form.fullName1C,
             article: form.article,
-            barcode: form.barcode
+            barcode: form.barcode,
+            excludeDraftId: editingId
           })
         });
         if (res.ok) {
@@ -319,7 +335,7 @@ export default function App() {
       } catch (_) {}
     }, 250);
     return () => clearTimeout(timer);
-  }, [form.name, form.fullName1C, form.article, form.barcode]);
+  }, [form.name, form.fullName1C, form.article, form.barcode, editingId]);
 
   const loadProducts = async () => {
     const res = await fetch('/api/products');
@@ -392,20 +408,40 @@ export default function App() {
     if (!form.name.trim()) return;
     setSaving(true);
     try {
-      const res = await fetch('/api/products', {
-        method: 'POST',
+      const url = editingId ? `/api/products/${editingId}` : '/api/products';
+      const method = editingId ? 'PATCH' : 'POST';
+      const payload = editingId ? {
+        name: form.name,
+        fullName1C: form.fullName1C,
+        brand: form.brand,
+        article: form.article,
+        barcode: form.barcode,
+        unit: form.unit,
+        packQty: form.packQty,
+        priceIn: form.priceIn || null,
+        vatRate: form.vatRate,
+        category1C: form.category1C,
+        uktzed: form.uktzed,
+        dk021: form.dk021,
+        weightKg: form.weightKg || null,
+        status: targetStatus
+      } : {
+        ...form,
+        status: targetStatus,
+        duplicateCode1C: form.duplicateMatch?.code1C || null,
+        duplicateName1C: form.duplicateMatch?.name || null,
+        createdByEmail: user?.email || null,
+        createdByName: user?.name || null
+      };
+
+      const res = await fetch(url, {
+        method,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...form,
-          status: targetStatus,
-          duplicateCode1C: form.duplicateMatch?.code1C || null,
-          duplicateName1C: form.duplicateMatch?.name || null,
-          createdByEmail: user?.email || null,
-          createdByName: user?.name || null
-        })
+        body: JSON.stringify(payload)
       });
       if (res.ok) {
         setForm(EMPTY_FORM);
+        setEditingId(null);
         setSmartInput('');
         setLiveMatches([]);
         setStrictConflicts([]);
@@ -416,6 +452,53 @@ export default function App() {
       }
     } finally {
       setSaving(false);
+    }
+  };
+
+  const startEditingProduct = (p) => {
+    setEditingId(p.id);
+    setForm({
+      ...EMPTY_FORM,
+      name: p.name || '',
+      fullName1C: p.fullName1C || '',
+      brand: p.brand || '',
+      article: p.article || '',
+      barcode: p.barcode || '',
+      unit: p.unit || 'шт',
+      packQty: p.packQty || 1,
+      priceIn: p.priceIn ?? '',
+      vatRate: p.vatRate || '20%',
+      category1C: p.category1C || '',
+      uktzed: p.uktzed || '',
+      dk021: p.dk021 || '',
+      weightKg: p.weightKg ?? '',
+      imageUrl: p.imageUrl || ''
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handlePasteBatch = async () => {
+    if (!pasteText.trim()) return;
+    setUploadingBatch(true);
+    try {
+      const res = await fetch('/api/products/parse-batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: pasteText })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setBatchResult(data);
+        const initialSel = new Set();
+        data.items.forEach((it, idx) => {
+          if (!it.isDuplicate) initialSel.add(idx);
+        });
+        setSelectedBatchIdx(initialSel);
+        setPasteMode(false);
+        setPasteText('');
+      }
+    } finally {
+      setUploadingBatch(false);
     }
   };
 
@@ -583,7 +666,29 @@ export default function App() {
             <Upload size={16} />
             {uploadingBatch ? t.uploadingBtn : t.uploadBtn}
           </button>
+          <button className="btn" onClick={() => setPasteMode(m => !m)}>
+            <ListPlus size={16} />
+            {t.pasteListBtn}
+          </button>
         </div>
+        {pasteMode && (
+          <div style={{ marginTop: 10 }}>
+            <textarea
+              className="textarea"
+              rows={4}
+              value={pasteText}
+              onChange={e => setPasteText(e.target.value)}
+              placeholder={t.pasteListPh}
+            />
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 8 }}>
+              <button className="btn btn-sm" onClick={() => setPasteMode(false)}>{t.batchClose}</button>
+              <button className="btn btn-primary btn-sm" onClick={handlePasteBatch} disabled={uploadingBatch || !pasteText.trim()}>
+                <Sparkles size={14} />
+                {t.pasteParseBtn}
+              </button>
+            </div>
+          </div>
+        )}
         <div className="chips">
           <span style={{ fontSize: 12, color: 'var(--text-muted)', alignSelf: 'center' }}>{t.examplesLabel}</span>
           {EXAMPLES.map((ex, idx) => (
@@ -740,7 +845,16 @@ export default function App() {
       <div className="grid-2">
         <section className="card">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
-            <h3 style={{ margin: 0, fontSize: 15 }}>{t.mainDataTitle}</h3>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <h3 style={{ margin: 0, fontSize: 15 }}>
+                {editingId ? `${t.editingLabel}${editingId}` : t.mainDataTitle}
+              </h3>
+              {editingId && (
+                <button className="btn btn-sm" onClick={() => { setEditingId(null); setForm(EMPTY_FORM); setStrictConflicts([]); }}>
+                  {t.cancelEdit}
+                </button>
+              )}
+            </div>
             {form.imageUrl && (
               <img src={form.imageUrl} alt="" style={{ width: 48, height: 48, objectFit: 'contain', borderRadius: 6, border: '1px solid var(--border)' }} />
             )}
@@ -942,6 +1056,9 @@ export default function App() {
                   <td>{statusLabel(p.status)}</td>
                   <td style={{ textAlign: 'right' }}>
                     <div style={{ display: 'inline-flex', gap: 6 }}>
+                      <button className="btn btn-sm" onClick={() => startEditingProduct(p)}>
+                        <Pencil size={14} />
+                      </button>
                       {p.status === 'draft' && (
                         <button className="btn btn-sm" onClick={() => handleUpdateStatus(p.id, 'ready_for_1c')}>
                           <CheckCircle2 size={14} color="var(--success)" />
