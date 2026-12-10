@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Sparkles, PackagePlus, Search, AlertTriangle, CheckCircle2,
   Trash2, Send, ChevronDown, ChevronUp, FileSpreadsheet,
-  RefreshCw, Database, Copy, Upload, X, Pencil, ListPlus, Globe
+  RefreshCw, Database, Copy, Upload, X, Pencil, ListPlus, Globe, Image as ImageIcon
 } from 'lucide-react';
 
 const TRANSLATIONS = {
@@ -99,7 +99,15 @@ const TRANSLATIONS = {
     sendAllDrafts: 'Все черновики в 1С',
     packUnitLabel: 'Доп. упаковка (кратность)',
     exportXlsx: 'Excel (.xlsx)',
-    exportXml: 'XML (1С)'
+    exportXml: 'XML (1С)',
+    photoLabel: 'Фото товара (500×500, белый фон) *',
+    photoMissing: 'Обязательно для отправки в 1С',
+    photoBadge500: '500×500 · Белый фон',
+    findPhotoBtn: 'Найти фото в сети',
+    findingPhotoBtn: 'Ищу фото...',
+    uploadPhotoBtn: 'Загрузить с ПК',
+    processPhotoBtn: 'В 500×500',
+    processingPhoto: 'Обработка...'
   },
   ua: {
     title: 'Створення товарів (1С)',
@@ -194,7 +202,15 @@ const TRANSLATIONS = {
     sendAllDrafts: 'Усі чернетки в 1С',
     packUnitLabel: 'Дод. упаковка (кратність)',
     exportXlsx: 'Excel (.xlsx)',
-    exportXml: 'XML (1С)'
+    exportXml: 'XML (1С)',
+    photoLabel: 'Фото товару (500×500, білий фон) *',
+    photoMissing: "Обов'язково для відправки в 1С",
+    photoBadge500: '500×500 · Білий фон',
+    findPhotoBtn: 'Знайти фото в мережі',
+    findingPhotoBtn: 'Шукаю фото...',
+    uploadPhotoBtn: 'Завантажити з ПК',
+    processPhotoBtn: 'У 500×500',
+    processingPhoto: 'Обробка...'
   }
 };
 
@@ -266,7 +282,11 @@ export default function App() {
   const [webResults, setWebResults] = useState([]);
   const [webSearching, setWebSearching] = useState(false);
   const [dragActive, setDragActive] = useState(false);
+  const [imageCandidates, setImageCandidates] = useState([]);
+  const [searchingImages, setSearchingImages] = useState(false);
+  const [processingImage, setProcessingImage] = useState(false);
   const fileInputRef = useRef(null);
+  const photoFileRef = useRef(null);
 
   const t = TRANSLATIONS[language] || TRANSLATIONS.ru;
 
@@ -447,6 +467,7 @@ export default function App() {
         uktzed: form.uktzed,
         dk021: form.dk021,
         weightKg: form.weightKg || null,
+        imageUrl: form.imageUrl || null,
         status: targetStatus
       } : {
         ...form,
@@ -582,6 +603,66 @@ export default function App() {
       }
     } finally {
       setWebSearching(false);
+    }
+  };
+
+  const handleSearchImages = async () => {
+    const q = (form.name || smartInput || '').trim();
+    if (!q) return;
+    setSearchingImages(true);
+    try {
+      const res = await fetch('/api/products/search-images', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: q })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setImageCandidates(data.images || []);
+      }
+    } finally {
+      setSearchingImages(false);
+    }
+  };
+
+  const handleProcessImageUrl = async (url) => {
+    if (!url?.trim()) return;
+    setProcessingImage(true);
+    try {
+      const res = await fetch('/api/products/process-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setForm(f => ({ ...f, imageUrl: data.imageUrl }));
+        setImageCandidates([]);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        if (err.error) alert(err.error);
+      }
+    } finally {
+      setProcessingImage(false);
+    }
+  };
+
+  const handleProcessImageFile = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setProcessingImage(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const res = await fetch('/api/products/process-image', { method: 'POST', body: fd });
+      if (res.ok) {
+        const data = await res.json();
+        setForm(f => ({ ...f, imageUrl: data.imageUrl }));
+        setImageCandidates([]);
+      }
+    } finally {
+      setProcessingImage(false);
+      e.target.value = '';
     }
   };
 
@@ -964,9 +1045,6 @@ export default function App() {
                 </button>
               )}
             </div>
-            {form.imageUrl && (
-              <img src={form.imageUrl} alt="" style={{ width: 48, height: 48, objectFit: 'contain', borderRadius: 6, border: '1px solid var(--border)' }} />
-            )}
           </div>
           <div className="field-grid">
             <div className="field full">
@@ -1037,6 +1115,63 @@ export default function App() {
               <label className="field-label"><span>{t.packUnitLabel}</span></label>
               <input className="input" value={form.packUnit || ''} onChange={e => setForm({ ...form, packUnit: e.target.value })} placeholder="коробка / ящик" />
             </div>
+
+            {/* Mandatory 500x500 White-Background Photo Block */}
+            <div className="field full" style={{ marginTop: 6, padding: 12, borderRadius: 10, border: `1px solid ${form.imageUrl ? 'var(--border)' : 'var(--warning)'}`, background: 'var(--surface-alt)' }}>
+              <label className="field-label" style={{ marginBottom: 8 }}>
+                <span>{t.photoLabel}</span>
+                {form.imageUrl
+                  ? <span className="badge badge-high">{t.photoBadge500}</span>
+                  : <span className="badge badge-review">{t.photoMissing}</span>}
+              </label>
+              <div style={{ display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap' }}>
+                <div style={{ width: 96, height: 96, borderRadius: 8, background: '#ffffff', border: '1px solid var(--border)', display: 'grid', placeItems: 'center', overflow: 'hidden', flexShrink: 0 }}>
+                  {form.imageUrl
+                    ? <img src={form.imageUrl} alt="" style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+                    : <ImageIcon size={28} color="#94a3b8" />}
+                </div>
+                <div style={{ flex: 1, minWidth: 200, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <input
+                      className="input"
+                      value={form.imageUrl || ''}
+                      onChange={e => setForm({ ...form, imageUrl: e.target.value })}
+                      placeholder="https://... или загрузите/найдите фото"
+                    />
+                    {form.imageUrl && !form.imageUrl.startsWith('/api/images/') && (
+                      <button className="btn btn-sm" onClick={() => handleProcessImageUrl(form.imageUrl)} disabled={processingImage}>
+                        {processingImage ? t.processingPhoto : t.processPhotoBtn}
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button className="btn btn-sm" onClick={handleSearchImages} disabled={searchingImages || (!form.name && !smartInput)}>
+                      <Globe size={14} />
+                      {searchingImages ? t.findingPhotoBtn : t.findPhotoBtn}
+                    </button>
+                    <input ref={photoFileRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={handleProcessImageFile} />
+                    <button className="btn btn-sm" onClick={() => photoFileRef.current?.click()} disabled={processingImage}>
+                      <Upload size={14} />
+                      {processingImage ? t.processingPhoto : t.uploadPhotoBtn}
+                    </button>
+                  </div>
+                </div>
+              </div>
+              {imageCandidates.length > 0 && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(84px, 1fr))', gap: 8, marginTop: 10 }}>
+                  {imageCandidates.map((img, i) => (
+                    <div
+                      key={i}
+                      onClick={() => handleProcessImageUrl(img.image)}
+                      style={{ height: 84, borderRadius: 8, background: '#fff', border: '1px solid var(--border)', cursor: 'pointer', overflow: 'hidden', display: 'grid', placeItems: 'center', padding: 4 }}
+                      title={img.title}
+                    >
+                      <img src={img.thumbnail || img.image} alt="" style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }} />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </section>
 
@@ -1106,7 +1241,7 @@ export default function App() {
             <button className="btn" style={{ flex: 1 }} onClick={() => handleSave('draft')} disabled={saving || !form.name || strictConflicts.length > 0}>
               {t.saveDraft}
             </button>
-            <button className="btn btn-success" style={{ flex: 1 }} onClick={() => handleSave('ready_for_1c')} disabled={saving || !form.name || strictConflicts.length > 0}>
+            <button className="btn btn-success" style={{ flex: 1 }} onClick={() => handleSave('ready_for_1c')} disabled={saving || !form.name || !form.imageUrl?.trim() || strictConflicts.length > 0} title={!form.imageUrl?.trim() ? t.photoMissing : ''}>
               <Send size={15} />
               {t.sendTo1C}
             </button>

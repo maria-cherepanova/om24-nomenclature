@@ -71,3 +71,13 @@ model Catalog1CCache {
   @@index([article])
   @@index([barcode])
 }
+
+model ProductImage {
+  id        String   @id @default(uuid())
+  data      Bytes
+  mimeType  String   @default("image/jpeg")
+  width     Int      @default(500)
+  height    Int      @default(500)
+  sourceUrl String?
+  createdAt DateTime @default(now())
+}

@@ -12,7 +12,8 @@ const { PrismaClient } = require('@prisma/client');
 const {
   extractFromLine, scrapeProductUrl, parseExcelBuffer, parsePdfBuffer,
   parseImageBuffer, buildExcelExportBuffer, buildXml1C,
-  enrichWithLLM, lookupBarcodeOnline, searchWebForProduct, isBlockedDomain
+  enrichWithLLM, lookupBarcodeOnline, searchWebForProduct, isBlockedDomain,
+  normalizeImageTo500WhiteBg, searchProductImages
 } = require('./parser');
 
 const upload = multer({
@@ -431,6 +432,25 @@ app.post('/api/products/smart-extract', async (req, res) => {
 
     parsed = await enrichWithLLM(raw, parsed, presets);
 
+    // Automatically ensure a 500x500 white-background product image is fetched and stored
+    let finalImageUrl = '';
+    try {
+      let candidateUrl = parsed.imageUrl || '';
+      if (!candidateUrl && parsed.name) {
+        const imgs = await searchProductImages(parsed.name);
+        if (imgs.length > 0) candidateUrl = imgs[0].image;
+      }
+      if (candidateUrl) {
+        const processed = await normalizeImageTo500WhiteBg(candidateUrl);
+        if (processed) {
+          const savedImg = await prisma.productImage.create({
+            data: { data: processed, mimeType: 'image/jpeg', width: 500, height: 500, sourceUrl: candidateUrl }
+          });
+          finalImageUrl = `/api/images/${savedImg.id}.jpg`;
+        }
+      }
+    } catch (_) {}
+
     // Search full 1C cache for duplicates
     const duplicateMatches = await findCatalogMatches(parsed.name, {
       article: parsed.article,
@@ -456,7 +476,7 @@ app.post('/api/products/smart-extract', async (req, res) => {
       uktzed: duplicate?.uktzed || parsed.uktzed || '',
       dk021: parsed.dk021 || '',
       weightKg: parsed.weightKg ?? null,
-      imageUrl: parsed.imageUrl || '',
+      imageUrl: finalImageUrl || parsed.imageUrl || '',
       description: parsed.description || '',
       scrapeStatus: parsed.scrapeStatus || null,
       aiEnriched: !!parsed.aiEnriched,
@@ -471,6 +491,59 @@ app.post('/api/products/smart-extract', async (req, res) => {
         unit: 'high'
       }
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Serve processed 500x500 white-bg images from PostgreSQL
+app.get('/api/images/:id', async (req, res) => {
+  try {
+    const cleanId = String(req.params.id || '').replace(/\.jpg$/i, '');
+    const img = await prisma.productImage.findUnique({ where: { id: cleanId } });
+    if (!img) return res.status(404).send('Not found');
+    res.setHeader('Content-Type', img.mimeType || 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.send(Buffer.from(img.data));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Search product images in web
+app.post('/api/products/search-images', async (req, res) => {
+  try {
+    const q = String(req.body?.query || '').trim();
+    if (!q) return res.status(400).json({ error: 'Пустой запрос для поиска фото' });
+    const images = await searchProductImages(q);
+    res.json({ images });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Download or upload an image and normalize to 500x500 JPEG on pure white background
+app.post('/api/products/process-image', upload.single('file'), async (req, res) => {
+  try {
+    const source = req.file ? req.file.buffer : req.body?.url;
+    if (!source) return res.status(400).json({ error: 'Передайте файл или URL картинки' });
+    if (typeof source === 'string' && isBlockedDomain(source)) {
+      return res.status(400).json({ error: 'Сайты в зонах .ru / .su / .рф / .by заблокированы.' });
+    }
+    const processed = await normalizeImageTo500WhiteBg(source);
+    if (!processed) {
+      return res.status(422).json({ error: 'Не удалось загрузить или обработать изображение' });
+    }
+    const saved = await prisma.productImage.create({
+      data: {
+        data: processed,
+        mimeType: 'image/jpeg',
+        width: 500,
+        height: 500,
+        sourceUrl: typeof source === 'string' ? source : null
+      }
+    });
+    res.json({ imageUrl: `/api/images/${saved.id}.jpg`, width: 500, height: 500 });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -814,6 +887,9 @@ app.post('/api/products/check-duplicates', async (req, res) => {
 app.post('/api/products', async (req, res) => {
   try {
     const data = req.body;
+    if (data.status === 'ready_for_1c' && !String(data.imageUrl || '').trim()) {
+      return res.status(400).json({ error: 'Фото товара (500×500) обязательно перед отправкой в 1С.' });
+    }
     const conflicts = await checkStrictDuplicates({
       name: data.name,
       fullName1C: data.fullName1C,
@@ -867,6 +943,13 @@ app.patch('/api/products/:id', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
     const data = req.body;
+    if (data.status === 'ready_for_1c') {
+      const cur = await prisma.productDraft.findUnique({ where: { id } });
+      const effectiveImg = data.imageUrl !== undefined ? data.imageUrl : cur?.imageUrl;
+      if (!String(effectiveImg || '').trim()) {
+        return res.status(400).json({ error: 'Фото товара (500×500) обязательно перед отправкой в 1С.' });
+      }
+    }
     if (data.name !== undefined || data.article !== undefined || data.barcode !== undefined) {
       const existing = await prisma.productDraft.findUnique({ where: { id } });
       if (existing) {

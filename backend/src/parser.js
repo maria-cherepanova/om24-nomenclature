@@ -2,6 +2,7 @@ const cheerio = require('cheerio');
 const XLSX = require('xlsx');
 const pdfParse = require('pdf-parse');
 const Tesseract = require('tesseract.js');
+const sharp = require('sharp');
 
 const KNOWN_BRANDS = [
   'SvetoCopy', 'Xerox', 'Zoom', 'HP', 'Canon', 'Samsung', 'Logitech',
@@ -601,6 +602,82 @@ function buildXml1C(products) {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<NomenclatureImport generatedAt="${new Date().toISOString()}">\n${itemsXml}\n</NomenclatureImport>\n`;
 }
 
+async function normalizeImageTo500WhiteBg(bufferOrUrl) {
+  let rawBuf = bufferOrUrl;
+  if (typeof bufferOrUrl === 'string') {
+    if (!bufferOrUrl.startsWith('http') || isBlockedDomain(bufferOrUrl)) return null;
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 8000);
+    const resp = await fetch(bufferOrUrl, {
+      signal: ctrl.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Accept': 'image/*,*/*;q=0.8'
+      }
+    });
+    clearTimeout(t);
+    if (!resp.ok) return null;
+    const ct = resp.headers.get('content-type') || '';
+    if (!ct.includes('image')) return null;
+    rawBuf = Buffer.from(await resp.arrayBuffer());
+  }
+
+  if (!Buffer.isBuffer(rawBuf) || rawBuf.length < 100) return null;
+
+  return sharp(rawBuf)
+    .rotate()
+    .flatten({ background: { r: 255, g: 255, b: 255 } })
+    .resize(460, 460, { fit: 'contain', background: { r: 255, g: 255, b: 255 } })
+    .extend({ top: 20, bottom: 20, left: 20, right: 20, background: { r: 255, g: 255, b: 255 } })
+    .jpeg({ quality: 90, mozjpeg: true })
+    .toBuffer();
+}
+
+async function searchProductImages(query) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  try {
+    const searchQ = `${q} белый фон -site:ru -site:su -site:by`;
+    const ctrl1 = new AbortController();
+    const t1 = setTimeout(() => ctrl1.abort(), 6000);
+    const htmlResp = await fetch(`https://duckduckgo.com/?q=${encodeURIComponent(searchQ)}&iax=images&ia=images`, {
+      signal: ctrl1.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
+    });
+    clearTimeout(t1);
+    const html = await htmlResp.text();
+    const vqdMatch = html.match(/vqd=["']?([\d-]+)["']?/);
+    if (!vqdMatch) return [];
+
+    const ctrl2 = new AbortController();
+    const t2 = setTimeout(() => ctrl2.abort(), 6000);
+    const jsonResp = await fetch(`https://duckduckgo.com/i.js?l=ua-uk&o=json&q=${encodeURIComponent(searchQ)}&vqd=${vqdMatch[1]}&f=,,,&p=1`, {
+      signal: ctrl2.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': 'https://duckduckgo.com/'
+      }
+    });
+    clearTimeout(t2);
+    if (!jsonResp.ok) return [];
+    const data = await jsonResp.json();
+    const list = Array.isArray(data?.results) ? data.results : [];
+    return list
+      .filter(it => it.image && !isBlockedDomain(it.image) && !isBlockedDomain(it.url || ''))
+      .slice(0, 8)
+      .map(it => ({
+        title: it.title || q,
+        image: it.image,
+        thumbnail: it.thumbnail || it.image,
+        width: it.width,
+        height: it.height,
+        source: it.url || ''
+      }));
+  } catch (_) {
+    return [];
+  }
+}
+
 module.exports = {
   extractFromLine,
   scrapeProductUrl,
@@ -612,5 +689,7 @@ module.exports = {
   enrichWithLLM,
   lookupBarcodeOnline,
   searchWebForProduct,
-  isBlockedDomain
+  isBlockedDomain,
+  normalizeImageTo500WhiteBg,
+  searchProductImages
 };
