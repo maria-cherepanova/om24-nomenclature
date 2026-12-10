@@ -448,14 +448,81 @@ function isBlockedDomain(urlOrHost) {
   }
 }
 
-// Web search via DuckDuckGo HTML (Ukraine region, Russian/Belarusian domains strictly blocked)
-async function searchWebForProduct(query) {
-  const q = String(query || '').trim();
-  if (!q) return [];
+async function searchPromUa(query) {
   try {
-    const searchQuery = `${q} Україна -site:ru -site:su -site:by`;
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), 7000);
+    const resp = await fetch(`https://prom.ua/ua/search?search_term=${encodeURIComponent(query)}`, {
+      signal: ctrl.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'uk-UA,uk;q=0.9,ru;q=0.8'
+      }
+    });
+    clearTimeout(t);
+    if (!resp.ok) return [];
+    const html = await resp.text();
+    const $ = cheerio.load(html);
+    const seen = new Set();
+    const out = [];
+    $('a').each((_, el) => {
+      const h = $(el).attr('href') || '';
+      const title = ($(el).attr('title') || $(el).text() || '').replace(/\s+/g, ' ').trim();
+      if (/\/p\d+-/.test(h) && title.length >= 6 && out.length < 5) {
+        const url = h.startsWith('http') ? h : `https://prom.ua${h}`;
+        const cleanUrl = url.split('?')[0];
+        if (!seen.has(cleanUrl) && !isBlockedDomain(cleanUrl)) {
+          seen.add(cleanUrl);
+          out.push({ title, url: cleanUrl, domain: 'prom.ua', snippet: 'Prom.ua — маркетплейс України' });
+        }
+      }
+    });
+    return out;
+  } catch (_) {
+    return [];
+  }
+}
+
+async function searchRozetkaUa(query) {
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 6000);
+    const r = await fetch(`https://search.rozetka.com.ua/search/api/v6/?front-type=xl&country=UA&lang=uk&text=${encodeURIComponent(query)}`, {
+      signal: ctrl.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
+    });
+    clearTimeout(t);
+    if (!r.ok) return [];
+    const d = await r.json();
+    const ids = (d?.data?.goods || []).slice(0, 4).map(g => g.id).filter(Boolean);
+    if (!ids.length) return [];
+
+    const ctrl2 = new AbortController();
+    const t2 = setTimeout(() => ctrl2.abort(), 6000);
+    const r2 = await fetch(`https://xl-catalog-api.rozetka.com.ua/v4/goods/get-details?country=UA&lang=uk&product_ids=${ids.join(',')}`, {
+      signal: ctrl2.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
+    });
+    clearTimeout(t2);
+    if (!r2.ok) return [];
+    const d2 = await r2.json();
+    const items = Array.isArray(d2?.data) ? d2.data : [];
+    return items.slice(0, 4).map(g => ({
+      title: g.title || '',
+      url: g.href || `https://rozetka.com.ua/ua/p${g.id}/`,
+      domain: 'rozetka.com.ua',
+      snippet: g.price ? `${g.price} грн · Rozetka Україна` : 'Rozetka Україна'
+    })).filter(x => x.title && x.url);
+  } catch (_) {
+    return [];
+  }
+}
+
+async function searchDuckDuckGoUa(query) {
+  try {
+    const searchQuery = `${query} Україна -site:ru -site:su -site:by`;
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 5000);
     const resp = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(searchQuery)}&kl=ua-uk`, {
       signal: ctrl.signal,
       headers: {
@@ -464,7 +531,7 @@ async function searchWebForProduct(query) {
       }
     });
     clearTimeout(t);
-    if (!resp.ok) return [];
+    if (resp.status !== 200) return [];
     const html = await resp.text();
     const $ = cheerio.load(html);
     const results = [];
@@ -487,12 +554,30 @@ async function searchWebForProduct(query) {
         }
       }
     });
-    // Sort .ua domains first
-    results.sort((a, b) => (b.domain.endsWith('.ua') ? 1 : 0) - (a.domain.endsWith('.ua') ? 1 : 0));
-    return results.slice(0, 6);
+    return results.slice(0, 4);
   } catch (_) {
     return [];
   }
+}
+
+// Multi-source Ukrainian web search (Prom.ua + Rozetka + DuckDuckGo, RU/BY blocked)
+async function searchWebForProduct(query) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const [rozetka, prom, ddg] = await Promise.all([
+    searchRozetkaUa(q),
+    searchPromUa(q),
+    searchDuckDuckGoUa(q)
+  ]);
+  const merged = [...rozetka, ...prom, ...ddg];
+  const seen = new Set();
+  const unique = [];
+  for (const r of merged) {
+    if (!r.url || seen.has(r.url) || isBlockedDomain(r.url)) continue;
+    seen.add(r.url);
+    unique.push(r);
+  }
+  return unique.slice(0, 8);
 }
 
 async function parseImageBuffer(buffer, presets = [], mimeType = 'image/jpeg') {

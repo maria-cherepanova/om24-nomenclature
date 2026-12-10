@@ -460,6 +460,7 @@ export default function App() {
         article: form.article,
         barcode: form.barcode,
         unit: form.unit,
+        packUnit: form.packUnit || null,
         packQty: form.packQty,
         priceIn: form.priceIn || null,
         vatRate: form.vatRate,
@@ -493,6 +494,9 @@ export default function App() {
       } else if (res.status === 409) {
         const errData = await res.json().catch(() => ({}));
         setStrictConflicts(errData.conflicts || [{ message: errData.error || 'Дубль товара' }]);
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        if (errData.error) alert(errData.error);
       }
     } finally {
       setSaving(false);
@@ -509,6 +513,7 @@ export default function App() {
       article: p.article || '',
       barcode: p.barcode || '',
       unit: p.unit || 'шт',
+      packUnit: p.packUnit || '',
       packQty: p.packQty || 1,
       priceIn: p.priceIn ?? '',
       vatRate: p.vatRate || '20%',
@@ -547,11 +552,16 @@ export default function App() {
   };
 
   const handleUpdateStatus = async (id, status) => {
-    await fetch(`/api/products/${id}`, {
+    const res = await fetch(`/api/products/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status })
     });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      if (err.error) alert(err.error);
+      return;
+    }
     loadProducts();
   };
 
@@ -668,12 +678,22 @@ export default function App() {
 
   const handleSendAllDrafts = async () => {
     const drafts = products.filter(p => p.status === 'draft');
+    let sent = 0;
+    let skippedNoPhoto = 0;
     for (const d of drafts) {
-      await fetch(`/api/products/${d.id}`, {
+      if (!d.imageUrl) {
+        skippedNoPhoto++;
+        continue;
+      }
+      const res = await fetch(`/api/products/${d.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: 'ready_for_1c' })
       });
+      if (res.ok) sent++;
+    }
+    if (skippedNoPhoto > 0) {
+      alert(`Отправлено в 1С: ${sent}. Пропущено без фото: ${skippedNoPhoto} (добавьте фото 500×500 в карточке).`);
     }
     loadProducts();
   };
