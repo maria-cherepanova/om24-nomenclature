@@ -94,17 +94,17 @@ async function syncFromOfficemanager() {
       };
     });
 
-    // Replace cache atomically in chunks inside a transaction
+    // Replace cache atomically in chunks inside a transaction (60s timeout for 11k+ rows)
     await prisma.$transaction(async (tx) => {
       await tx.catalog1CCache.deleteMany({});
-      const chunkSize = 1000;
+      const chunkSize = 2500;
       for (let i = 0; i < mapped.length; i += chunkSize) {
         await tx.catalog1CCache.createMany({
           data: mapped.slice(i, i + chunkSize),
           skipDuplicates: true
         });
       }
-    });
+    }, { maxWait: 10000, timeout: 60000 });
 
     syncState.lastSyncAt = new Date().toISOString();
     syncState.lastSyncCount = mapped.length;
