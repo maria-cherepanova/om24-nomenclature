@@ -154,6 +154,10 @@ async function seedDefaults() {
   }
 }
 
+function normalizeSku(str) {
+  return String(str || '').toLowerCase().replace(/[\s\-_./\\]+/g, '').trim();
+}
+
 // Bilingual RU <-> UA normalization & synonym expansion
 function crossLangNorm(str) {
   return String(str || '')
@@ -162,6 +166,8 @@ function crossLangNorm(str) {
     .replace(/[єэё]/g, 'е')
     .replace(/ґ/g, 'г')
     .replace(/['’`"]/g, '')
+    .replace(/(\d)([\p{L}])/gu, '$1 $2')
+    .replace(/([\p{L}])(\d)/gu, '$1 $2')
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -228,7 +234,8 @@ async function refreshCatalogIndex() {
     ...item,
     normName: crossLangNorm(item.name),
     artLower: (item.article || '').toLowerCase(),
-    bcStr: `${item.barcode || ''} ${item.barcodesJson || ''}`
+    artNorm: normalizeSku(item.article),
+    bcStr: `${item.barcode || ''} ${item.barcodesJson || ''}`.replace(/\s+/g, '')
   }));
   return catalogMemIndex;
 }
@@ -237,7 +244,7 @@ async function refreshCatalogIndex() {
 async function findCatalogMatches(query, { article = '', barcode = '', limit = 10 } = {}) {
   const cleanQ = String(query || '').trim();
   const cleanArt = String(article || '').trim();
-  const cleanBc = String(barcode || '').trim();
+  const cleanBc = String(barcode || '').replace(/\s+/g, '').trim();
 
   if (!cleanQ && !cleanArt && !cleanBc) return [];
   if (catalogMemIndex.length === 0) {
@@ -249,6 +256,8 @@ async function findCatalogMatches(query, { article = '', barcode = '', limit = 1
   const expandedTokens = qTokens.map(t => expandTokenVariants(t));
   const cleanQLower = cleanQ.toLowerCase();
   const cleanArtLower = cleanArt.toLowerCase();
+  const cleanArtNorm = normalizeSku(cleanArt);
+  const qArtNorm = normalizeSku(cleanQ);
 
   const scored = [];
   for (const item of catalogMemIndex) {
@@ -263,10 +272,10 @@ async function findCatalogMatches(query, { article = '', barcode = '', limit = 1
       score += 100;
       reasons.push('Код 1С');
     }
-    if (cleanArtLower && item.artLower === cleanArtLower) {
+    if ((cleanArtNorm && item.artNorm === cleanArtNorm) || (qArtNorm.length >= 3 && item.artNorm === qArtNorm)) {
       score += 95;
       reasons.push('Точный артикул');
-    } else if (cleanArtLower && item.artLower.includes(cleanArtLower)) {
+    } else if (cleanArtLower && (item.artLower.includes(cleanArtLower) || (cleanArtNorm.length >= 3 && item.artNorm.includes(cleanArtNorm)))) {
       score += 65;
       reasons.push('Артикул');
     }
@@ -646,6 +655,8 @@ app.get('/api/products', async (req, res) => {
 function normalizeTitle(str) {
   return String(str || '')
     .toLowerCase()
+    .replace(/(\d)([\p{L}])/gu, '$1 $2')
+    .replace(/([\p{L}])(\d)/gu, '$1 $2')
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -654,8 +665,9 @@ function normalizeTitle(str) {
 // Strict programmatic duplicate check across 1C catalog AND existing drafts
 async function checkStrictDuplicates({ name, fullName1C, article, barcode, excludeDraftId = null }) {
   const conflicts = [];
-  const cleanBc = String(barcode || '').trim();
+  const cleanBc = String(barcode || '').replace(/\s+/g, '').trim();
   const cleanArt = String(article || '').trim();
+  const normArt = normalizeSku(cleanArt);
   const normName = normalizeTitle(name);
   const normFull = normalizeTitle(fullName1C);
 
@@ -700,11 +712,10 @@ async function checkStrictDuplicates({ name, fullName1C, article, barcode, exclu
     }
   }
 
-  // 2. Strict Article (SKU) check
-  if (cleanArt.length >= 3) {
-    const artIn1C = await prisma.catalog1CCache.findFirst({
-      where: { article: { equals: cleanArt, mode: 'insensitive' } }
-    });
+  // 2. Strict Article (SKU) check (insensitive to case, spaces, hyphens)
+  if (normArt.length >= 3) {
+    if (catalogMemIndex.length === 0) await refreshCatalogIndex();
+    const artIn1C = catalogMemIndex.find(c => c.artNorm === normArt);
     if (artIn1C) {
       conflicts.push({
         field: 'article',
@@ -717,12 +728,13 @@ async function checkStrictDuplicates({ name, fullName1C, article, barcode, exclu
       });
     }
 
-    const artInDrafts = await prisma.productDraft.findFirst({
+    const draftsWithArt = await prisma.productDraft.findMany({
       where: {
-        article: { equals: cleanArt, mode: 'insensitive' },
+        article: { not: null },
         ...(excludeDraftId ? { id: { not: excludeDraftId } } : {})
       }
     });
+    const artInDrafts = draftsWithArt.find(d => normalizeSku(d.article) === normArt);
     if (artInDrafts) {
       conflicts.push({
         field: 'article',
