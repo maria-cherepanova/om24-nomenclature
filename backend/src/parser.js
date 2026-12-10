@@ -427,18 +427,39 @@ async function lookupBarcodeOnline(ean) {
   return null;
 }
 
-// Web search via DuckDuckGo HTML so managers can find products right inside CRM
+const BLOCKED_TLDS = ['.ru', '.su', '.by', '.xn--p1ai', '.xn--90ais']; // .ru, .su, .by, .рф, .бел
+const BLOCKED_HOSTS = [
+  'ozon.', 'wildberries.', 'wb.', 'yandex.', 'ya.ru', 'avito.', 'komus.',
+  'sbermegamarket', 'megamarket.', 'citilink.', 'dns-shop.', 'vseinstrumenti',
+  'leroymerlin.', 'market.yandex', 'tiu.', 'pulscen.', 'blizko.'
+];
+
+function isBlockedDomain(urlOrHost) {
+  try {
+    const raw = String(urlOrHost || '').trim().toLowerCase();
+    const host = raw.includes('://') ? new URL(raw).hostname.toLowerCase() : raw.split('/')[0];
+    if (!host) return false;
+    if (BLOCKED_TLDS.some(tld => host.endsWith(tld))) return true;
+    if (BLOCKED_HOSTS.some(b => host.includes(b))) return true;
+    return false;
+  } catch (_) {
+    return false;
+  }
+}
+
+// Web search via DuckDuckGo HTML (Ukraine region, Russian/Belarusian domains strictly blocked)
 async function searchWebForProduct(query) {
   const q = String(query || '').trim();
   if (!q) return [];
   try {
+    const searchQuery = `${q} Україна -site:ru -site:su -site:by`;
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), 7000);
-    const resp = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`, {
+    const resp = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(searchQuery)}&kl=ua-uk`, {
       signal: ctrl.signal,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        'Accept-Language': 'uk-UA,uk;q=0.9,ru;q=0.8'
+        'Accept-Language': 'uk-UA,uk;q=0.9,en;q=0.7'
       }
     });
     clearTimeout(t);
@@ -457,12 +478,16 @@ async function searchWebForProduct(query) {
           href = decodeURIComponent(u.searchParams.get('uddg') || href);
         } catch (_) {}
       }
-      if (title && href.startsWith('http')) {
+      if (title && href.startsWith('http') && !isBlockedDomain(href)) {
         let domain = '';
         try { domain = new URL(href).hostname.replace(/^www\./, ''); } catch (_) {}
-        results.push({ title, url: href, domain, snippet });
+        if (!isBlockedDomain(domain)) {
+          results.push({ title, url: href, domain, snippet });
+        }
       }
     });
+    // Sort .ua domains first
+    results.sort((a, b) => (b.domain.endsWith('.ua') ? 1 : 0) - (a.domain.endsWith('.ua') ? 1 : 0));
     return results.slice(0, 6);
   } catch (_) {
     return [];
@@ -586,5 +611,6 @@ module.exports = {
   buildXml1C,
   enrichWithLLM,
   lookupBarcodeOnline,
-  searchWebForProduct
+  searchWebForProduct,
+  isBlockedDomain
 };

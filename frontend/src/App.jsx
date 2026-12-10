@@ -404,6 +404,9 @@ export default function App() {
         if (data.duplicateMatches) {
           setLiveMatches(data.duplicateMatches);
         }
+      } else {
+        const err = await res.json().catch(() => ({}));
+        if (err.error) alert(err.error);
       }
     } finally {
       setExtracting(false);

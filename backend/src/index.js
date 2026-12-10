@@ -12,7 +12,7 @@ const { PrismaClient } = require('@prisma/client');
 const {
   extractFromLine, scrapeProductUrl, parseExcelBuffer, parsePdfBuffer,
   parseImageBuffer, buildExcelExportBuffer, buildXml1C,
-  enrichWithLLM, lookupBarcodeOnline, searchWebForProduct
+  enrichWithLLM, lookupBarcodeOnline, searchWebForProduct, isBlockedDomain
 } = require('./parser');
 
 const upload = multer({
@@ -393,6 +393,9 @@ app.post('/api/products/smart-extract', async (req, res) => {
     let detectedType = sourceType;
     if (raw.startsWith('http://') || raw.startsWith('https://')) {
       detectedType = 'url';
+      if (isBlockedDomain(raw)) {
+        return res.status(400).json({ error: 'Сайты в зонах .ru / .su / .рф / .by заблокированы. Используйте украинские или международные сайты.' });
+      }
     } else if (/^\d{8,14}$/.test(raw)) {
       detectedType = 'barcode';
     }
