@@ -254,9 +254,40 @@ function getInitialParam(name, fallback) {
   }
 }
 
+const SESSION_KEY = 'om24_nom_session';
+let inMemorySessionToken = '';
+
+function getSessionToken() {
+  if (inMemorySessionToken) return inMemorySessionToken;
+  try {
+    const saved = window.sessionStorage.getItem(SESSION_KEY) || '';
+    if (saved) inMemorySessionToken = saved;
+    return saved;
+  } catch (_) {
+    return '';
+  }
+}
+
+function saveSessionToken(token) {
+  inMemorySessionToken = token || '';
+  try {
+    if (token) window.sessionStorage.setItem(SESSION_KEY, token);
+    else window.sessionStorage.removeItem(SESSION_KEY);
+  } catch (_) {}
+}
+
+const ALLOWED_CRM_ORIGINS = new Set([
+  'https://crm.officem.com.ua',
+  'https://crm.37-60-246-45.nip.io',
+  typeof window !== 'undefined' ? window.location.origin : '',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173'
+]);
+
 export default function App() {
   const [theme, setTheme] = useState(() => getInitialParam('theme', 'light') === 'dark' ? 'dark' : 'light');
   const [language, setLanguage] = useState(() => getInitialParam('lang', 'ru') === 'ua' ? 'ua' : 'ru');
+  const [authStatus, setAuthStatus] = useState('checking');
   const [smartInput, setSmartInput] = useState('');
   const [extracting, setExtracting] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
@@ -287,16 +318,50 @@ export default function App() {
   const [processingImage, setProcessingImage] = useState(false);
   const fileInputRef = useRef(null);
   const photoFileRef = useRef(null);
+  const initialSsoRef = useRef('');
 
   const t = TRANSLATIONS[language] || TRANSLATIONS.ru;
+
+  const apiFetch = async (url, options = {}) => {
+    const makeHeaders = (tok) => {
+      const h = new Headers(options.headers || {});
+      if (tok) h.set('Authorization', `Bearer ${tok}`);
+      return h;
+    };
+    let tok = getSessionToken();
+    let res = await fetch(url, { ...options, headers: makeHeaders(tok) });
+    if (res.status === 401 && initialSsoRef.current) {
+      try {
+        const vr = await fetch('/api/sso/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ssoToken: initialSsoRef.current })
+        });
+        if (vr.ok) {
+          const vd = await vr.json();
+          if (vd?.sessionToken) {
+            saveSessionToken(vd.sessionToken);
+            if (vd.user) setUser(vd.user);
+            res = await fetch(url, { ...options, headers: makeHeaders(vd.sessionToken) });
+          }
+        }
+      } catch (_) {}
+    }
+    if (res.status === 401) {
+      saveSessionToken('');
+      setAuthStatus('unauthorized');
+    }
+    return res;
+  };
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
-  // Listen to parent CRM postMessage for theme & language changes
+  // Listen to parent CRM postMessage for theme & language changes (with strict origin check)
   useEffect(() => {
     const onMessage = (event) => {
+      if (!ALLOWED_CRM_ORIGINS.has(event.origin)) return;
       if (!event.data || typeof event.data !== 'object') return;
       if (event.data.type === 'CRM_THEME_CHANGE' && event.data.theme) {
         setTheme(event.data.theme === 'dark' ? 'dark' : 'light');
@@ -310,24 +375,67 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const ssoToken = params.get('sso') || params.get('ssoToken');
-    if (ssoToken) {
-      fetch('/api/sso/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ssoToken })
-      })
-        .then(r => r.ok ? r.json() : null)
-        .then(data => { if (data?.user) setUser(data.user); })
-        .catch(() => {});
-    }
-    loadProducts();
-    loadCatalogStats();
-    fetch('/api/presets').then(r => r.json()).then(setPresets).catch(() => {});
+    const initAuth = async () => {
+      const urlObj = new URL(window.location.href);
+      const ssoToken = urlObj.searchParams.get('sso') || urlObj.searchParams.get('ssoToken');
+      if (ssoToken) {
+        initialSsoRef.current = ssoToken;
+        // Strip SSO token from URL bar / browser history immediately
+        urlObj.searchParams.delete('sso');
+        urlObj.searchParams.delete('ssoToken');
+        try {
+          window.history.replaceState(null, '', urlObj.pathname + (urlObj.search || ''));
+        } catch (_) {}
+
+        try {
+          const r = await fetch('/api/sso/verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ssoToken })
+          });
+          if (r.ok) {
+            const data = await r.json();
+            if (data?.sessionToken) {
+              saveSessionToken(data.sessionToken);
+              if (data.user) setUser(data.user);
+              setAuthStatus('authenticated');
+              loadProducts();
+              loadCatalogStats();
+              apiFetch('/api/presets').then(pr => pr.ok ? pr.json() : []).then(setPresets).catch(() => {});
+              return;
+            }
+          }
+        } catch (_) {}
+        saveSessionToken('');
+        setAuthStatus('unauthorized');
+        return;
+      }
+
+      const cached = getSessionToken();
+      if (cached) {
+        try {
+          const r = await fetch('/api/sso/me', {
+            headers: { Authorization: `Bearer ${cached}` }
+          });
+          if (r.ok) {
+            const data = await r.json();
+            if (data?.user) setUser(data.user);
+            setAuthStatus('authenticated');
+            loadProducts();
+            loadCatalogStats();
+            apiFetch('/api/presets').then(pr => pr.ok ? pr.json() : []).then(setPresets).catch(() => {});
+            return;
+          }
+        } catch (_) {}
+        saveSessionToken('');
+      }
+      setAuthStatus('unauthorized');
+    };
+    initAuth();
   }, []);
 
   useEffect(() => {
+    if (authStatus !== 'authenticated') return;
     const q = smartInput.trim();
     if (q.length < 2) {
       setLiveMatches([]);
@@ -336,7 +444,7 @@ export default function App() {
     const timer = setTimeout(async () => {
       setSearchingCatalog(true);
       try {
-        const res = await fetch(`/api/1c/catalog/search?q=${encodeURIComponent(q)}`);
+        const res = await apiFetch(`/api/1c/catalog/search?q=${encodeURIComponent(q)}`);
         if (res.ok) {
           const data = await res.json();
           setLiveMatches(data);
@@ -347,17 +455,18 @@ export default function App() {
       }
     }, 280);
     return () => clearTimeout(timer);
-  }, [smartInput]);
+  }, [smartInput, authStatus]);
 
   // Live strict duplicate validation on form fields (barcode, SKU, normalized name)
   useEffect(() => {
+    if (authStatus !== 'authenticated') return;
     if (!form.name?.trim() && !form.article?.trim() && !form.barcode?.trim()) {
       setStrictConflicts([]);
       return;
     }
     const timer = setTimeout(async () => {
       try {
-        const res = await fetch('/api/products/check-duplicates', {
+        const res = await apiFetch('/api/products/check-duplicates', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -375,16 +484,16 @@ export default function App() {
       } catch (_) {}
     }, 250);
     return () => clearTimeout(timer);
-  }, [form.name, form.fullName1C, form.article, form.barcode, editingId]);
+  }, [form.name, form.fullName1C, form.article, form.barcode, editingId, authStatus]);
 
   const loadProducts = async () => {
-    const res = await fetch('/api/products');
+    const res = await apiFetch('/api/products');
     if (res.ok) setProducts(await res.json());
   };
 
   const loadCatalogStats = async () => {
     try {
-      const res = await fetch('/api/1c/catalog/stats');
+      const res = await apiFetch('/api/1c/catalog/stats');
       if (res.ok) setCatalogStats(await res.json());
     } catch (_) {}
   };
@@ -392,7 +501,7 @@ export default function App() {
   const handleSyncCatalog = async () => {
     setCatalogStats(s => ({ ...s, syncing: true }));
     try {
-      const res = await fetch('/api/1c/sync-from-om', { method: 'POST' });
+      const res = await apiFetch('/api/1c/sync-from-om', { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
         setCatalogStats({ totalItems: data.totalItems, lastSyncAt: data.lastSyncAt, syncing: false });
@@ -408,7 +517,7 @@ export default function App() {
     setExtracting(true);
     setDismissedDuplicates(false);
     try {
-      const res = await fetch('/api/products/smart-extract', {
+      const res = await apiFetch('/api/products/smart-extract', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ input: val })
@@ -479,7 +588,7 @@ export default function App() {
         createdByName: user?.name || null
       };
 
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -530,7 +639,7 @@ export default function App() {
     if (!pasteText.trim()) return;
     setUploadingBatch(true);
     try {
-      const res = await fetch('/api/products/parse-batch', {
+      const res = await apiFetch('/api/products/parse-batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: pasteText })
@@ -552,7 +661,7 @@ export default function App() {
   };
 
   const handleUpdateStatus = async (id, status) => {
-    const res = await fetch(`/api/products/${id}`, {
+    const res = await apiFetch(`/api/products/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status })
@@ -566,8 +675,8 @@ export default function App() {
   };
 
   const handleDelete = async (id) => {
-    await fetch(`/api/products/${id}`, { method: 'DELETE' });
-    loadProducts();
+    const res = await apiFetch(`/api/products/${id}`, { method: 'DELETE' });
+    if (res.ok) loadProducts();
   };
 
   const handleFileUpload = async (e) => {
@@ -582,7 +691,7 @@ export default function App() {
     try {
       const fd = new FormData();
       fd.append('file', file);
-      const res = await fetch('/api/products/parse-batch', { method: 'POST', body: fd });
+      const res = await apiFetch('/api/products/parse-batch', { method: 'POST', body: fd });
       if (res.ok) {
         const data = await res.json();
         setBatchResult(data);
@@ -591,6 +700,9 @@ export default function App() {
           if (!it.isDuplicate) initialSel.add(idx);
         });
         setSelectedBatchIdx(initialSel);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        if (err.error) alert(err.error);
       }
     } finally {
       setUploadingBatch(false);
@@ -602,7 +714,7 @@ export default function App() {
     if (!q) return;
     setWebSearching(true);
     try {
-      const res = await fetch('/api/products/web-search', {
+      const res = await apiFetch('/api/products/web-search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: q })
@@ -621,7 +733,7 @@ export default function App() {
     if (!q) return;
     setSearchingImages(true);
     try {
-      const res = await fetch('/api/products/search-images', {
+      const res = await apiFetch('/api/products/search-images', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: q })
@@ -639,7 +751,7 @@ export default function App() {
     if (!url?.trim()) return;
     setProcessingImage(true);
     try {
-      const res = await fetch('/api/products/process-image', {
+      const res = await apiFetch('/api/products/process-image', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url })
@@ -664,11 +776,14 @@ export default function App() {
     try {
       const fd = new FormData();
       fd.append('file', file);
-      const res = await fetch('/api/products/process-image', { method: 'POST', body: fd });
+      const res = await apiFetch('/api/products/process-image', { method: 'POST', body: fd });
       if (res.ok) {
         const data = await res.json();
         setForm(f => ({ ...f, imageUrl: data.imageUrl }));
         setImageCandidates([]);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        if (err.error) alert(err.error);
       }
     } finally {
       setProcessingImage(false);
@@ -685,7 +800,7 @@ export default function App() {
         skippedNoPhoto++;
         continue;
       }
-      const res = await fetch(`/api/products/${d.id}`, {
+      const res = await apiFetch(`/api/products/${d.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: 'ready_for_1c' })
@@ -704,7 +819,7 @@ export default function App() {
     if (!toCreate.length) return;
     setSaving(true);
     try {
-      const res = await fetch('/api/products/batch', {
+      const res = await apiFetch('/api/products/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -722,6 +837,25 @@ export default function App() {
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleExport = async (fmt) => {
+    const ext = fmt === 'xml' ? 'xml' : 'xlsx';
+    const res = await apiFetch(`/api/products/export/${ext}?status=${encodeURIComponent(statusFilter)}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      alert(err.error || 'Ошибка экспорта');
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = ext === 'xml'
+      ? `nomenclature_1c_${new Date().toISOString().slice(0, 10)}.xml`
+      : `nomenclature_${new Date().toISOString().slice(0, 10)}.xlsx`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const exportCsv = () => {
@@ -770,6 +904,38 @@ export default function App() {
   const activeMatches = !dismissedDuplicates
     ? (liveMatches.length > 0 ? liveMatches : form.duplicateMatches || [])
     : [];
+
+  if (authStatus === 'checking') {
+    return (
+      <div className="app-shell" style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '70vh' }}>
+        <div className="card" style={{ padding: '28px 36px', textAlign: 'center' }}>
+          <RefreshCw size={26} className="spin" style={{ color: 'var(--primary)', marginBottom: 10 }} />
+          <div style={{ fontWeight: 600 }}>{language === 'ua' ? 'Перевірка доступу CRM OM24...' : 'Проверка доступа CRM OM24...'}</div>
+        </div>
+      </div>
+    );
+  }
+
+  if (authStatus === 'unauthorized') {
+    return (
+      <div className="app-shell" style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '70vh' }}>
+        <div className="card" style={{ maxWidth: 460, padding: '28px 32px', textAlign: 'center' }}>
+          <AlertTriangle size={34} style={{ color: 'var(--warning)', marginBottom: 12 }} />
+          <h2 style={{ margin: '0 0 8px', fontSize: 18 }}>
+            {language === 'ua' ? 'Потрібен вхід через CRM OM24' : 'Требуется вход через CRM OM24'}
+          </h2>
+          <p style={{ margin: '0 0 18px', color: 'var(--text-muted)', fontSize: 14 }}>
+            {language === 'ua'
+              ? 'Цей модуль захищений авторизацією та відкривається з вкладки «Створення товарів» у CRM OM24.'
+              : 'Этот модуль защищён авторизацией и открывается из вкладки «Создание товаров» в CRM OM24.'}
+          </p>
+          <a className="btn btn-primary" href="https://crm.officem.com.ua/nomenclature" target="_top" style={{ textDecoration: 'none' }}>
+            {language === 'ua' ? 'Відкрити CRM OM24' : 'Открыть CRM OM24'}
+          </a>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="app-shell">
@@ -1290,13 +1456,13 @@ export default function App() {
               <option value="ready_for_1c">{t.statusReady}</option>
               <option value="synced_1c">{t.statusSynced}</option>
             </select>
-            <a className="btn btn-sm" href={`/api/products/export/xlsx?status=${statusFilter}`} download style={{ textDecoration: 'none' }}>
+            <button className="btn btn-sm" type="button" onClick={() => handleExport('xlsx')}>
               <FileSpreadsheet size={15} />
               {t.exportXlsx}
-            </a>
-            <a className="btn btn-sm" href={`/api/products/export/xml?status=${statusFilter}`} download style={{ textDecoration: 'none' }}>
+            </button>
+            <button className="btn btn-sm" type="button" onClick={() => handleExport('xml')}>
               {t.exportXml}
-            </a>
+            </button>
             {products.some(p => p.status === 'draft') && (
               <button className="btn btn-success btn-sm" onClick={handleSendAllDrafts}>
                 <Send size={14} />

@@ -1,8 +1,147 @@
+const dns = require('dns').promises;
+const net = require('net');
 const cheerio = require('cheerio');
 const XLSX = require('xlsx');
 const pdfParse = require('pdf-parse');
 const Tesseract = require('tesseract.js');
 const sharp = require('sharp');
+
+function isPrivateOrReservedIp(ip) {
+  const raw = String(ip || '').trim().toLowerCase();
+  if (!raw) return true;
+  if (raw.startsWith('::ffff:')) {
+    return isPrivateOrReservedIp(raw.slice(7));
+  }
+  const kind = net.isIP(raw);
+  if (kind === 4) {
+    const parts = raw.split('.').map(Number);
+    if (parts.length !== 4 || parts.some(n => Number.isNaN(n) || n < 0 || n > 255)) return true;
+    const [a, b, c] = parts;
+    if (a === 0) return true;                          // 0.0.0.0/8
+    if (a === 10) return true;                         // 10.0.0.0/8 (private / Coolify internal)
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+    if (a === 127) return true;                        // 127.0.0.0/8 (loopback)
+    if (a === 169 && b === 254) return true;           // 169.254.0.0/16 (link-local / metadata)
+    if (a === 172 && b >= 16 && b <= 31) return true;  // 172.16.0.0/12 (private / Docker)
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+    if (a === 192 && b === 168) return true;           // 192.168.0.0/16 (private)
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a === 198 && b === 51 && c === 100) return true;
+    if (a === 203 && b === 0 && c === 113) return true;
+    if (a >= 224) return true;                         // multicast & reserved
+    return false;
+  }
+  if (kind === 6) {
+    const clean = raw.split('%')[0];
+    if (clean === '::' || clean === '::1') return true;
+    if (clean.startsWith('fe8') || clean.startsWith('fe9') || clean.startsWith('fea') || clean.startsWith('feb')) return true; // fe80::/10
+    if (clean.startsWith('fc') || clean.startsWith('fd')) return true; // fc00::/7 ULA
+    if (clean.startsWith('ff')) return true; // multicast
+    if (clean.startsWith('2001:db8:')) return true;
+    return false;
+  }
+  return true;
+}
+
+async function assertSafeExternalUrl(rawUrl) {
+  let u;
+  try {
+    u = new URL(String(rawUrl || '').trim());
+  } catch (_) {
+    throw new Error('Некорректный URL');
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error('Разрешены только HTTP/HTTPS ссылки');
+  }
+  if (u.username || u.password) {
+    throw new Error('Ссылки с логином/паролем в URL запрещены');
+  }
+  const host = u.hostname.toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    throw new Error('Внутренние и локальные адреса запрещены');
+  }
+  if (isBlockedDomain(host)) {
+    throw new Error('Домен заблокирован политикой безопасности');
+  }
+  if (net.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error('Доступ к приватным и локальным IP-адресам запрещён');
+    }
+    return u.toString();
+  }
+  let records;
+  try {
+    records = await dns.lookup(host, { all: true });
+  } catch (_) {
+    throw new Error('Не удалось разрешить доменное имя');
+  }
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new Error('Домен не вернул IP-адрес');
+  }
+  for (const rec of records) {
+    if (isPrivateOrReservedIp(rec.address)) {
+      throw new Error('Домен указывает на запрещённый внутренний IP-адрес');
+    }
+  }
+  return u.toString();
+}
+
+async function readResponseBufferWithLimit(resp, maxBytes) {
+  const cl = parseInt(resp.headers.get('content-length') || '', 10);
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    throw new Error('Ответ внешнего сервера превышает допустимый размер');
+  }
+  if (!resp.body || typeof resp.body.getReader !== 'function') {
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.length > maxBytes) throw new Error('Ответ внешнего сервера превышает допустимый размер');
+    return buf;
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('Ответ внешнего сервера превышает допустимый размер');
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
+}
+
+async function safeFetchExternal(rawUrl, options = {}, { maxBytes = 8 * 1024 * 1024, timeoutMs = 8000, maxRedirects = 5 } = {}) {
+  let currentUrl = await assertSafeExternalUrl(rawUrl);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      const resp = await fetch(currentUrl, {
+        ...options,
+        redirect: 'manual',
+        signal: ctrl.signal
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get('location');
+        if (!loc) return { ok: false, status: resp.status, headers: resp.headers, buffer: Buffer.alloc(0) };
+        const nextUrl = new URL(loc, currentUrl).toString();
+        currentUrl = await assertSafeExternalUrl(nextUrl);
+        continue;
+      }
+      const buffer = await readResponseBufferWithLimit(resp, maxBytes);
+      return { ok: resp.ok, status: resp.status, headers: resp.headers, buffer, finalUrl: currentUrl };
+    }
+    throw new Error('Слишком много перенаправлений');
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 const KNOWN_BRANDS = [
   'SvetoCopy', 'Xerox', 'Zoom', 'HP', 'Canon', 'Samsung', 'Logitech',
@@ -126,17 +265,13 @@ async function scrapeProductUrl(url, presets = []) {
   };
 
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
-    const resp = await fetch(url, {
-      signal: controller.signal,
+    const resp = await safeFetchExternal(url, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7'
       }
-    });
-    clearTimeout(timeout);
+    }, { maxBytes: 5 * 1024 * 1024, timeoutMs: 8000, maxRedirects: 5 });
 
     if (!resp.ok) {
       result.scrapeStatus = `http_${resp.status}`;
@@ -144,7 +279,7 @@ async function scrapeProductUrl(url, presets = []) {
       return { ...base, ...result, name: result.name || base.name };
     }
 
-    const html = await resp.text();
+    const html = resp.buffer.toString('utf8');
     const $ = cheerio.load(html);
 
     // 1. Try JSON-LD schema.org Product
@@ -265,7 +400,8 @@ async function enrichWithLLM(rawInput, parsed, presets = []) {
   if (!geminiKey && !openaiKey) return parsed;
 
   const categories = presets.map(p => p.category1C).join('; ');
-  const prompt = `Ты ассистент по номенклатуре 1С (Украина). Извлеки и аккуратно заполни поля товара из ввода: "${rawInput}".
+  const safeInput = String(rawInput || '').slice(0, 1500);
+  const prompt = `Ты ассистент по номенклатуре 1С (Украина). Извлеки и аккуратно заполни поля товара из ввода: "${safeInput}".
 Уже распознано: ${JSON.stringify({ name: parsed.name, brand: parsed.brand, article: parsed.article, barcode: parsed.barcode, unit: parsed.unit, packQty: parsed.packQty, priceIn: parsed.priceIn })}.
 Доступные группы 1С: [${categories}].
 Подбери наиболее подходящую группу из списка, реальный код УКТ ЗЕД (10 цифр с пробелами, например "4802 56 20 00") и код ДК 021:2015, а также стандартизированное название для 1С ("fullName1C") без рекламного мусора.
@@ -311,7 +447,13 @@ async function enrichWithLLM(rawInput, parsed, presets = []) {
 }
 
 function parseExcelBuffer(buffer, presets = []) {
-  const wb = XLSX.read(buffer, { type: 'buffer' });
+  const wb = XLSX.read(buffer, {
+    type: 'buffer',
+    dense: true,
+    cellFormula: false,
+    cellHTML: false,
+    cellStyles: false
+  });
   const sheetName = wb.SheetNames[0];
   const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { header: 1, defval: '' });
 
@@ -691,25 +833,29 @@ async function normalizeImageTo500WhiteBg(bufferOrUrl) {
   let rawBuf = bufferOrUrl;
   if (typeof bufferOrUrl === 'string') {
     if (!bufferOrUrl.startsWith('http') || isBlockedDomain(bufferOrUrl)) return null;
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 8000);
-    const resp = await fetch(bufferOrUrl, {
-      signal: ctrl.signal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        'Accept': 'image/*,*/*;q=0.8'
-      }
-    });
-    clearTimeout(t);
-    if (!resp.ok) return null;
-    const ct = resp.headers.get('content-type') || '';
-    if (!ct.includes('image')) return null;
-    rawBuf = Buffer.from(await resp.arrayBuffer());
+    try {
+      const resp = await safeFetchExternal(bufferOrUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          'Accept': 'image/jpeg,image/png,image/webp,image/gif,image/*;q=0.8'
+        }
+      }, { maxBytes: 10 * 1024 * 1024, timeoutMs: 8000, maxRedirects: 5 });
+      if (!resp.ok) return null;
+      const ct = (resp.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('image') || ct.includes('svg')) return null;
+      rawBuf = resp.buffer;
+    } catch (_) {
+      return null;
+    }
   }
 
-  if (!Buffer.isBuffer(rawBuf) || rawBuf.length < 100) return null;
+  if (!Buffer.isBuffer(rawBuf) || rawBuf.length < 100 || rawBuf.length > 15 * 1024 * 1024) return null;
+  const head = rawBuf.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+  if (head.startsWith('<svg') || head.startsWith('<?xml') || head.startsWith('<!doctype') || head.startsWith('<html')) {
+    return null;
+  }
 
-  return sharp(rawBuf)
+  return sharp(rawBuf, { limitInputPixels: 25_000_000 })
     .rotate()
     .flatten({ background: { r: 255, g: 255, b: 255 } })
     .resize(460, 460, { fit: 'contain', background: { r: 255, g: 255, b: 255 } })
@@ -776,5 +922,8 @@ module.exports = {
   searchWebForProduct,
   isBlockedDomain,
   normalizeImageTo500WhiteBg,
-  searchProductImages
+  searchProductImages,
+  isPrivateOrReservedIp,
+  assertSafeExternalUrl,
+  safeFetchExternal
 };

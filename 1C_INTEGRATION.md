@@ -5,7 +5,7 @@
 ## 1. Выгрузка полного справочника 1С в сервис (для антидублей)
 
 **Endpoint:** `POST /api/1c/sync-catalog`  
-**Заголовок (опционально):** `x-1c-token: <ONE_C_SECRET>`
+**Заголовок (обязательно для всех эндпоинтов `/api/1c/sync-catalog`, `/api/1c/pending`, `/api/1c/confirm`):** `x-1c-token: <ONE_C_SECRET>`
 
 ```json
 {

@@ -3,6 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const compression = require('compression');
 const helmet = require('helmet');
+const { rateLimit } = require('express-rate-limit');
 const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
@@ -13,7 +14,7 @@ const {
   extractFromLine, scrapeProductUrl, parseExcelBuffer, parsePdfBuffer,
   parseImageBuffer, buildExcelExportBuffer, buildXml1C,
   enrichWithLLM, lookupBarcodeOnline, searchWebForProduct, isBlockedDomain,
-  normalizeImageTo500WhiteBg, searchProductImages
+  normalizeImageTo500WhiteBg, searchProductImages, assertSafeExternalUrl
 } = require('./parser');
 
 const upload = multer({
@@ -25,15 +26,180 @@ const prisma = new PrismaClient();
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+app.set('trust proxy', 1);
+
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://crm.officem.com.ua',
+  'https://crm.37-60-246-45.nip.io',
+  'https://nomenclature.37-60-246-45.nip.io',
+  ...(process.env.NODE_ENV !== 'production' ? [
+    'http://localhost:5173',
+    'http://localhost:3000',
+    'http://127.0.0.1:5173',
+    'http://127.0.0.1:3000'
+  ] : []),
+  ...(process.env.CORS_ORIGINS ? process.env.CORS_ORIGINS.split(',').map(s => s.trim()).filter(Boolean) : [])
+];
+const ALLOWED_CORS_ORIGINS = new Set(DEFAULT_ALLOWED_ORIGINS);
+const ALLOWED_FRAME_ANCESTORS = Array.from(new Set([
+  "'self'",
+  'https://crm.officem.com.ua',
+  'https://crm.37-60-246-45.nip.io',
+  ...(process.env.CRM_ORIGINS ? process.env.CRM_ORIGINS.split(',').map(s => s.trim()).filter(Boolean) : [])
+]));
+
 app.use(helmet({
-  contentSecurityPolicy: false,
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'"],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+      connectSrc: ["'self'"],
+      fontSrc: ["'self'", 'data:'],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+      formAction: ["'self'"],
+      frameAncestors: ALLOWED_FRAME_ANCESTORS,
+      upgradeInsecureRequests: null
+    }
+  },
   crossOriginEmbedderPolicy: false,
   crossOriginResourcePolicy: { policy: 'cross-origin' },
   xFrameOptions: false
 }));
 app.use(compression());
-app.use(cors());
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin || ALLOWED_CORS_ORIGINS.has(origin)) {
+      return callback(null, true);
+    }
+    return callback(null, false);
+  }
+}));
 app.use(express.json({ limit: '10mb' }));
+
+// Security & authentication helpers
+function getSsoSecret() {
+  return process.env.SSO_SECRET || process.env.SYSTEM_API_SECRET || '';
+}
+
+function getSessionSecret() {
+  const base = process.env.SESSION_SECRET || getSsoSecret();
+  if (!base) return '';
+  return crypto.createHash('sha256').update(`om24-nom-session:${base}`).digest('hex');
+}
+
+function get1CSecret() {
+  return process.env.ONE_C_SECRET || process.env.SYSTEM_API_SECRET || '';
+}
+
+function safeEqual(a, b) {
+  const s1 = String(a || '');
+  const s2 = String(b || '');
+  if (!s1 || !s2) return false;
+  const h1 = crypto.createHash('sha256').update(s1).digest();
+  const h2 = crypto.createHash('sha256').update(s2).digest();
+  return crypto.timingSafeEqual(h1, h2);
+}
+
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+function issueSessionToken(userPayload) {
+  const secret = getSessionSecret();
+  if (!secret) throw new Error('Session secret is not configured');
+  const payload = {
+    email: String(userPayload.email || ''),
+    name: String(userPayload.name || ''),
+    role: String(userPayload.role || ''),
+    department: userPayload.department ? String(userPayload.department) : null,
+    type: 'nom_session',
+    iat: Date.now(),
+    exp: Date.now() + SESSION_TTL_MS
+  };
+  const dataStr = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(dataStr).digest('base64url');
+  return `${dataStr}.${sig}`;
+}
+
+function verifySessionToken(token) {
+  const secret = getSessionSecret();
+  if (!secret || !token || typeof token !== 'string' || !token.includes('.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [dataStr, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', secret).update(dataStr).digest('base64url');
+  if (!safeEqual(sig, expectedSig)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(dataStr, 'base64url').toString('utf8'));
+    if (payload?.type !== 'nom_session') return null;
+    if (!payload.exp || Date.now() > payload.exp) return null;
+    if (!payload.email && !payload.name) return null;
+    return payload;
+  } catch (_) {
+    return null;
+  }
+}
+
+function requireUserAuth(req, res, next) {
+  const auth = String(req.headers.authorization || '');
+  if (!auth.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Требуется авторизация через CRM OM24' });
+  }
+  const token = auth.slice(7).trim();
+  const user = verifySessionToken(token);
+  if (!user) {
+    return res.status(401).json({ error: 'Сессия недействительна или истекла' });
+  }
+  req.user = user;
+  next();
+}
+
+function require1CAuth(req, res, next) {
+  const secret = get1CSecret();
+  if (!secret) {
+    return res.status(503).json({ error: 'Токен интеграции 1С (ONE_C_SECRET) не настроен на сервере' });
+  }
+  const authHdr = String(req.headers.authorization || '');
+  const bearer = authHdr.startsWith('Bearer ') ? authHdr.slice(7).trim() : '';
+  const token = String(req.headers['x-1c-token'] || req.headers['x-api-key'] || bearer || '');
+  if (!safeEqual(token, secret)) {
+    return res.status(401).json({ error: 'Недействительный токен 1С' });
+  }
+  next();
+}
+
+function sendServerError(res, label, err) {
+  console.error(`[API ERROR] ${label}:`, err);
+  return res.status(500).json({ error: 'Внутренняя ошибка сервера' });
+}
+
+const apiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 180,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req) => req.path === '/health',
+  message: { error: 'Слишком много запросов. Повторите через минуту.' }
+});
+
+const authLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Слишком много попыток авторизации. Повторите через минуту.' }
+});
+
+const heavyLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 25,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Превышен лимит запросов на распознавание/поиск. Подождите минуту.' }
+});
+
+app.use('/api', apiLimiter);
 
 let syncState = {
   syncing: false,
@@ -326,49 +492,79 @@ app.get('/api/health', (req, res) => {
 });
 
 // SSO verification compatible with crm-om24-system /api/sso/officemanager
-app.post('/api/sso/verify', (req, res) => {
+app.post('/api/sso/verify', authLimiter, (req, res) => {
   try {
-    const { ssoToken } = req.body;
-    if (!ssoToken || !ssoToken.includes('.')) {
+    const secret = getSsoSecret();
+    if (!secret) {
+      return res.status(503).json({ error: 'SSO_SECRET не настроен на сервере' });
+    }
+    const { ssoToken } = req.body || {};
+    if (!ssoToken || typeof ssoToken !== 'string' || !ssoToken.includes('.')) {
       return res.status(400).json({ error: 'Invalid SSO token' });
     }
-    const [dataStr, signature] = ssoToken.split('.');
-    const secret = process.env.SSO_SECRET || process.env.SYSTEM_API_SECRET || 'SUPER_SECRET_SSO_KEY_123';
+    const parts = ssoToken.split('.');
+    if (parts.length !== 2) {
+      return res.status(400).json({ error: 'Invalid SSO token format' });
+    }
+    const [dataStr, signature] = parts;
     const expectedSig = crypto.createHmac('sha256', secret).update(dataStr).digest('base64');
 
-    if (signature !== expectedSig) {
+    if (!safeEqual(signature, expectedSig)) {
       return res.status(403).json({ error: 'Invalid SSO signature' });
     }
 
     const payload = JSON.parse(Buffer.from(dataStr, 'base64').toString('utf8'));
+    if (!payload || typeof payload !== 'object' || (!payload.email && !payload.name)) {
+      return res.status(400).json({ error: 'Invalid SSO payload' });
+    }
     if (payload.exp && Date.now() > payload.exp) {
       return res.status(401).json({ error: 'SSO token expired' });
     }
 
-    res.json({ user: payload });
+    const sessionToken = issueSessionToken(payload);
+    res.json({
+      user: {
+        email: payload.email || '',
+        name: payload.name || '',
+        role: payload.role || '',
+        department: payload.department || null
+      },
+      sessionToken
+    });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return res.status(400).json({ error: 'Invalid SSO token' });
   }
 });
 
+app.get('/api/sso/me', requireUserAuth, (req, res) => {
+  res.json({
+    user: {
+      email: req.user.email,
+      name: req.user.name,
+      role: req.user.role,
+      department: req.user.department
+    }
+  });
+});
+
 // 1C catalog stats & sync
-app.get('/api/1c/catalog/stats', async (req, res) => {
+app.get('/api/1c/catalog/stats', requireUserAuth, async (req, res) => {
   try {
     const totalItems = await prisma.catalog1CCache.count();
     res.json({
       totalItems,
       lastSyncAt: syncState.lastSyncAt,
       syncing: syncState.syncing,
-      lastError: syncState.lastError
+      lastError: syncState.lastError ? 'Ошибка синхронизации (подробности в логах сервера)' : null
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'catalog/stats', err);
   }
 });
 
-app.get('/api/1c/catalog/search', async (req, res) => {
+app.get('/api/1c/catalog/search', requireUserAuth, async (req, res) => {
   try {
-    const q = String(req.query.q || '').trim();
+    const q = String(req.query.q || '').trim().slice(0, 160);
     if (!q) return res.json([]);
     const matches = await findCatalogMatches(q, {
       barcode: /^\d{8,14}$/.test(q) ? q : '',
@@ -377,34 +573,36 @@ app.get('/api/1c/catalog/search', async (req, res) => {
     });
     res.json(matches);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'catalog/search', err);
   }
 });
 
-app.post('/api/1c/sync-from-om', async (req, res) => {
+app.post('/api/1c/sync-from-om', requireUserAuth, heavyLimiter, async (req, res) => {
   try {
     const result = await syncFromOfficemanager();
     const totalItems = await prisma.catalog1CCache.count();
     res.json({ ...result, totalItems });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'sync-from-om', err);
   }
 });
 
 // Smart extraction endpoint (URL scraping, text, invoice line, barcode)
-app.post('/api/products/smart-extract', async (req, res) => {
+app.post('/api/products/smart-extract', requireUserAuth, heavyLimiter, async (req, res) => {
   try {
-    const { input = '', sourceType = 'text' } = req.body;
-    const raw = String(input).trim();
+    const { input = '', sourceType = 'text' } = req.body || {};
+    const raw = String(input).trim().slice(0, 2000);
     if (!raw) {
       return res.status(400).json({ error: 'Пустой запрос для анализа' });
     }
 
     let detectedType = sourceType;
-    if (raw.startsWith('http://') || raw.startsWith('https://')) {
+    if (sourceType === 'url' || /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
       detectedType = 'url';
-      if (isBlockedDomain(raw)) {
-        return res.status(400).json({ error: 'Сайты в зонах .ru / .su / .рф / .by заблокированы. Используйте украинские или международные сайты.' });
+      try {
+        await assertSafeExternalUrl(raw);
+      } catch (urlErr) {
+        return res.status(400).json({ error: urlErr.message || 'Недопустимая ссылка' });
       }
     } else if (/^\d{8,14}$/.test(raw)) {
       detectedType = 'barcode';
@@ -492,43 +690,51 @@ app.post('/api/products/smart-extract', async (req, res) => {
       }
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'products/smart-extract', err);
   }
 });
 
-// Serve processed 500x500 white-bg images from PostgreSQL
+// Serve processed 500x500 white-bg images from PostgreSQL (UUID v4 unguessable IDs for <img> & 1C sync)
 app.get('/api/images/:id', async (req, res) => {
   try {
     const cleanId = String(req.params.id || '').replace(/\.jpg$/i, '');
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanId)) {
+      return res.status(400).send('Invalid image id');
+    }
     const img = await prisma.productImage.findUnique({ where: { id: cleanId } });
     if (!img) return res.status(404).send('Not found');
-    res.setHeader('Content-Type', img.mimeType || 'image/jpeg');
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.send(Buffer.from(img.data));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'images/:id', err);
   }
 });
 
 // Search product images in web
-app.post('/api/products/search-images', async (req, res) => {
+app.post('/api/products/search-images', requireUserAuth, heavyLimiter, async (req, res) => {
   try {
-    const q = String(req.body?.query || '').trim();
+    const q = String(req.body?.query || '').trim().slice(0, 200);
     if (!q) return res.status(400).json({ error: 'Пустой запрос для поиска фото' });
     const images = await searchProductImages(q);
     res.json({ images });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'products/search-images', err);
   }
 });
 
 // Download or upload an image and normalize to 500x500 JPEG on pure white background
-app.post('/api/products/process-image', upload.single('file'), async (req, res) => {
+app.post('/api/products/process-image', requireUserAuth, heavyLimiter, upload.single('file'), async (req, res) => {
   try {
     const source = req.file ? req.file.buffer : req.body?.url;
     if (!source) return res.status(400).json({ error: 'Передайте файл или URL картинки' });
-    if (typeof source === 'string' && isBlockedDomain(source)) {
-      return res.status(400).json({ error: 'Сайты в зонах .ru / .su / .рф / .by заблокированы.' });
+    if (typeof source === 'string') {
+      try {
+        await assertSafeExternalUrl(source);
+      } catch (urlErr) {
+        return res.status(400).json({ error: urlErr.message || 'Недопустимый URL картинки' });
+      }
     }
     const processed = await normalizeImageTo500WhiteBg(source);
     if (!processed) {
@@ -540,29 +746,29 @@ app.post('/api/products/process-image', upload.single('file'), async (req, res) 
         mimeType: 'image/jpeg',
         width: 500,
         height: 500,
-        sourceUrl: typeof source === 'string' ? source : null
+        sourceUrl: typeof source === 'string' ? source.slice(0, 1000) : null
       }
     });
     res.json({ imageUrl: `/api/images/${saved.id}.jpg`, width: 500, height: 500 });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'products/process-image', err);
   }
 });
 
 // Web search endpoint (find product pages right inside CRM)
-app.post('/api/products/web-search', async (req, res) => {
+app.post('/api/products/web-search', requireUserAuth, heavyLimiter, async (req, res) => {
   try {
-    const q = String(req.body?.query || '').trim();
+    const q = String(req.body?.query || '').trim().slice(0, 200);
     if (!q) return res.status(400).json({ error: 'Пустой поисковый запрос' });
     const results = await searchWebForProduct(q);
     res.json({ results });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'products/web-search', err);
   }
 });
 
 // Batch parse endpoint (Excel .xlsx/.xls/.csv, PDF, or multi-line pasted text)
-app.post('/api/products/parse-batch', upload.single('file'), async (req, res) => {
+app.post('/api/products/parse-batch', requireUserAuth, heavyLimiter, upload.single('file'), async (req, res) => {
   try {
     const presets = await prisma.categoryPreset.findMany();
     let parsedItems = [];
@@ -614,19 +820,47 @@ app.post('/api/products/parse-batch', upload.single('file'), async (req, res) =>
       items: enriched
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'products/parse-batch', err);
   }
 });
 
+const ALLOWED_USER_STATUSES = new Set(['draft', 'review', 'ready_for_1c']);
+const ALLOWED_FILTER_STATUSES = new Set(['draft', 'review', 'ready_for_1c', 'synced_1c']);
+
+function parsePositiveInt(raw) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function parseOptionalFloat(val) {
+  if (val === undefined || val === null || val === '') return null;
+  const n = parseFloat(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function cleanOptStr(val, maxLen = 500) {
+  if (val === undefined || val === null) return null;
+  const s = String(val).trim();
+  return s ? s.slice(0, maxLen) : null;
+}
+
 // Bulk create non-duplicate products
-app.post('/api/products/batch', async (req, res) => {
+app.post('/api/products/batch', requireUserAuth, async (req, res) => {
   try {
-    const { items = [], status = 'draft', createdByEmail = null, createdByName = null } = req.body || {};
+    const { items = [], status = 'draft' } = req.body || {};
+    if (!Array.isArray(items)) return res.status(400).json({ error: 'Ожидается массив items' });
+    const safeStatus = ALLOWED_USER_STATUSES.has(status) ? status : 'draft';
+    const createdByEmail = cleanOptStr(req.user?.email, 200);
+    const createdByName = cleanOptStr(req.user?.name, 200);
     const created = [];
     const skipped = [];
 
-    for (const data of items) {
+    for (const data of items.slice(0, 100)) {
       if (!data?.name?.trim()) continue;
+      if (safeStatus === 'ready_for_1c' && !String(data.imageUrl || '').trim()) {
+        skipped.push({ name: data.name, reason: 'Фото товара (500×500) обязательно перед отправкой в 1С.' });
+        continue;
+      }
       const conflicts = await checkStrictDuplicates({
         name: data.name,
         fullName1C: data.fullName1C,
@@ -637,27 +871,28 @@ app.post('/api/products/batch', async (req, res) => {
         skipped.push({ name: data.name, reason: conflicts[0].message });
         continue;
       }
+      const packQtyVal = parseOptionalFloat(data.packQty);
       const item = await prisma.productDraft.create({
         data: {
-          sourceType: data.sourceType || 'file',
-          name: String(data.name).trim(),
-          fullName1C: String(data.fullName1C || data.name).trim(),
-          brand: data.brand ? String(data.brand).trim() : null,
-          article: data.article ? String(data.article).trim() : null,
-          barcode: data.barcode ? String(data.barcode).trim() : null,
-          unit: data.unit || 'шт',
-          packUnit: data.packUnit || null,
-          packQty: data.packQty ? parseFloat(data.packQty) : 1,
-          priceIn: data.priceIn ? parseFloat(data.priceIn) : null,
-          vatRate: data.vatRate || '20%',
-          category1C: data.category1C || null,
-          nomenclatureType: data.nomenclatureType || 'Товар',
-          uktzed: data.uktzed || null,
-          dk021: data.dk021 || null,
-          weightKg: data.weightKg ? parseFloat(data.weightKg) : null,
-          imageUrl: data.imageUrl || null,
-          description: data.description || null,
-          status,
+          sourceType: cleanOptStr(data.sourceType, 32) || 'file',
+          name: String(data.name).trim().slice(0, 300),
+          fullName1C: String(data.fullName1C || data.name).trim().slice(0, 400),
+          brand: cleanOptStr(data.brand, 120),
+          article: cleanOptStr(data.article, 120),
+          barcode: cleanOptStr(data.barcode, 64),
+          unit: cleanOptStr(data.unit, 32) || 'шт',
+          packUnit: cleanOptStr(data.packUnit, 32),
+          packQty: packQtyVal && packQtyVal > 0 ? packQtyVal : 1,
+          priceIn: parseOptionalFloat(data.priceIn),
+          vatRate: cleanOptStr(data.vatRate, 32) || '20%',
+          category1C: cleanOptStr(data.category1C, 200),
+          nomenclatureType: cleanOptStr(data.nomenclatureType, 64) || 'Товар',
+          uktzed: cleanOptStr(data.uktzed, 64),
+          dk021: cleanOptStr(data.dk021, 64),
+          weightKg: parseOptionalFloat(data.weightKg),
+          imageUrl: cleanOptStr(data.imageUrl, 500),
+          description: cleanOptStr(data.description, 1500),
+          status: safeStatus,
           createdByEmail,
           createdByName
         }
@@ -667,14 +902,15 @@ app.post('/api/products/batch', async (req, res) => {
 
     res.status(201).json({ createdCount: created.length, skippedCount: skipped.length, created, skipped });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'products/batch', err);
   }
 });
 
 // Export products to Excel (.xlsx) or XML (1C)
-app.get('/api/products/export/xlsx', async (req, res) => {
+app.get('/api/products/export/xlsx', requireUserAuth, async (req, res) => {
   try {
-    const where = req.query.status && req.query.status !== 'all' ? { status: req.query.status } : {};
+    const status = String(req.query.status || 'all');
+    const where = status !== 'all' && ALLOWED_FILTER_STATUSES.has(status) ? { status } : {};
     const items = await prisma.productDraft.findMany({ where, orderBy: { createdAt: 'desc' } });
     const buf = buildExcelExportBuffer(items);
     const fname = `nomenclature_${new Date().toISOString().slice(0, 10)}.xlsx`;
@@ -682,13 +918,14 @@ app.get('/api/products/export/xlsx', async (req, res) => {
     res.setHeader('Content-Disposition', `attachment; filename="${fname}"`);
     res.send(buf);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'products/export/xlsx', err);
   }
 });
 
-app.get('/api/products/export/xml', async (req, res) => {
+app.get('/api/products/export/xml', requireUserAuth, async (req, res) => {
   try {
-    const where = req.query.status && req.query.status !== 'all' ? { status: req.query.status } : {};
+    const status = String(req.query.status || 'all');
+    const where = status !== 'all' && ALLOWED_FILTER_STATUSES.has(status) ? { status } : {};
     const items = await prisma.productDraft.findMany({ where, orderBy: { createdAt: 'desc' } });
     const xml = buildXml1C(items);
     const fname = `nomenclature_1c_${new Date().toISOString().slice(0, 10)}.xml`;
@@ -696,16 +933,17 @@ app.get('/api/products/export/xml', async (req, res) => {
     res.setHeader('Content-Disposition', `attachment; filename="${fname}"`);
     res.send(xml);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'products/export/xml', err);
   }
 });
 
 // List products
-app.get('/api/products', async (req, res) => {
+app.get('/api/products', requireUserAuth, async (req, res) => {
   try {
-    const { status, search } = req.query;
+    const status = String(req.query.status || 'all');
+    const search = req.query.search ? String(req.query.search).trim().slice(0, 120) : '';
     const where = {};
-    if (status && status !== 'all') where.status = status;
+    if (status !== 'all' && ALLOWED_FILTER_STATUSES.has(status)) where.status = status;
     if (search) {
       where.OR = [
         { name: { contains: search, mode: 'insensitive' } },
@@ -720,7 +958,7 @@ app.get('/api/products', async (req, res) => {
     });
     res.json(items);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'products/list', err);
   }
 });
 
@@ -874,24 +1112,32 @@ async function checkStrictDuplicates({ name, fullName1C, article, barcode, exclu
 }
 
 // Check duplicates endpoint (live form validation)
-app.post('/api/products/check-duplicates', async (req, res) => {
+app.post('/api/products/check-duplicates', requireUserAuth, async (req, res) => {
   try {
     const conflicts = await checkStrictDuplicates(req.body || {});
     res.json({ hasConflicts: conflicts.length > 0, conflicts });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'products/check-duplicates', err);
   }
 });
 
 // Create product draft (with strict duplicate blocking)
-app.post('/api/products', async (req, res) => {
+app.post('/api/products', requireUserAuth, async (req, res) => {
   try {
-    const data = req.body;
-    if (data.status === 'ready_for_1c' && !String(data.imageUrl || '').trim()) {
+    const data = req.body || {};
+    const name = String(data.name || '').trim().slice(0, 300);
+    if (!name) {
+      return res.status(400).json({ error: 'Название товара обязательно' });
+    }
+    const status = data.status ? String(data.status) : 'draft';
+    if (!ALLOWED_USER_STATUSES.has(status)) {
+      return res.status(400).json({ error: 'Недопустимый статус карточки' });
+    }
+    if (status === 'ready_for_1c' && !String(data.imageUrl || '').trim()) {
       return res.status(400).json({ error: 'Фото товара (500×500) обязательно перед отправкой в 1С.' });
     }
     const conflicts = await checkStrictDuplicates({
-      name: data.name,
+      name,
       fullName1C: data.fullName1C,
       article: data.article,
       barcode: data.barcode
@@ -903,146 +1149,181 @@ app.post('/api/products', async (req, res) => {
       });
     }
 
+    const packQtyVal = parseOptionalFloat(data.packQty);
     const item = await prisma.productDraft.create({
       data: {
-        sourceType: data.sourceType || 'text',
-        sourceInput: data.sourceInput || null,
-        name: String(data.name || '').trim(),
-        fullName1C: String(data.fullName1C || data.name || '').trim(),
-        brand: data.brand ? String(data.brand).trim() : null,
-        article: data.article ? String(data.article).trim() : null,
-        barcode: data.barcode ? String(data.barcode).trim() : null,
-        unit: data.unit || 'шт',
-        packQty: data.packQty ? parseFloat(data.packQty) : 1,
-        packUnit: data.packUnit || null,
-        priceIn: data.priceIn ? parseFloat(data.priceIn) : null,
-        vatRate: data.vatRate || '20%',
-        category1C: data.category1C || null,
-        nomenclatureType: data.nomenclatureType || 'Товар',
-        uktzed: data.uktzed || null,
-        dk021: data.dk021 || null,
-        weightKg: data.weightKg ? parseFloat(data.weightKg) : null,
-        imageUrl: data.imageUrl || null,
-        description: data.description || null,
-        status: data.status || 'draft',
-        duplicateCode1C: data.duplicateCode1C || null,
-        duplicateName1C: data.duplicateName1C || null,
-        confidenceJson: data.confidence ? JSON.stringify(data.confidence) : null,
-        createdByEmail: data.createdByEmail || null,
-        createdByName: data.createdByName || null
+        sourceType: cleanOptStr(data.sourceType, 32) || 'text',
+        sourceInput: cleanOptStr(data.sourceInput, 2000),
+        name,
+        fullName1C: cleanOptStr(data.fullName1C, 400) || name,
+        brand: cleanOptStr(data.brand, 120),
+        article: cleanOptStr(data.article, 120),
+        barcode: cleanOptStr(data.barcode, 64),
+        unit: cleanOptStr(data.unit, 32) || 'шт',
+        packQty: packQtyVal && packQtyVal > 0 ? packQtyVal : 1,
+        packUnit: cleanOptStr(data.packUnit, 32),
+        priceIn: parseOptionalFloat(data.priceIn),
+        vatRate: cleanOptStr(data.vatRate, 32) || '20%',
+        category1C: cleanOptStr(data.category1C, 200),
+        nomenclatureType: cleanOptStr(data.nomenclatureType, 64) || 'Товар',
+        uktzed: cleanOptStr(data.uktzed, 64),
+        dk021: cleanOptStr(data.dk021, 64),
+        weightKg: parseOptionalFloat(data.weightKg),
+        imageUrl: cleanOptStr(data.imageUrl, 500),
+        description: cleanOptStr(data.description, 1500),
+        status,
+        duplicateCode1C: cleanOptStr(data.duplicateCode1C, 64),
+        duplicateName1C: cleanOptStr(data.duplicateName1C, 300),
+        confidenceJson: data.confidence ? JSON.stringify(data.confidence).slice(0, 1000) : null,
+        createdByEmail: cleanOptStr(req.user?.email, 200),
+        createdByName: cleanOptStr(req.user?.name, 200)
       }
     });
     res.status(201).json(item);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'products/create', err);
   }
 });
 
-// Update product draft (with strict duplicate blocking when key fields change)
-app.patch('/api/products/:id', async (req, res) => {
+// Update product draft (with strict allowlist & duplicate blocking when key fields change)
+app.patch('/api/products/:id', requireUserAuth, async (req, res) => {
   try {
-    const id = parseInt(req.params.id, 10);
-    const data = req.body;
-    if (data.status === 'ready_for_1c') {
-      const cur = await prisma.productDraft.findUnique({ where: { id } });
-      const effectiveImg = data.imageUrl !== undefined ? data.imageUrl : cur?.imageUrl;
-      if (!String(effectiveImg || '').trim()) {
-        return res.status(400).json({ error: 'Фото товара (500×500) обязательно перед отправкой в 1С.' });
-      }
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
+      return res.status(400).json({ error: 'Некорректный ID карточки' });
     }
+    const existing = await prisma.productDraft.findUnique({ where: { id } });
+    if (!existing) {
+      return res.status(404).json({ error: 'Карточка не найдена' });
+    }
+
+    const data = req.body || {};
+    if (data.status !== undefined && !ALLOWED_USER_STATUSES.has(String(data.status))) {
+      return res.status(400).json({ error: 'Недопустимый статус карточки' });
+    }
+
+    const targetStatus = data.status !== undefined ? String(data.status) : existing.status;
+    const effectiveImg = data.imageUrl !== undefined ? data.imageUrl : existing.imageUrl;
+    if (targetStatus === 'ready_for_1c' && !String(effectiveImg || '').trim()) {
+      return res.status(400).json({ error: 'Фото товара (500×500) обязательно перед отправкой в 1С.' });
+    }
+
     if (data.name !== undefined || data.article !== undefined || data.barcode !== undefined) {
-      const existing = await prisma.productDraft.findUnique({ where: { id } });
-      if (existing) {
-        const conflicts = await checkStrictDuplicates({
-          name: data.name ?? existing.name,
-          fullName1C: data.fullName1C ?? existing.fullName1C,
-          article: data.article !== undefined ? data.article : existing.article,
-          barcode: data.barcode !== undefined ? data.barcode : existing.barcode,
-          excludeDraftId: id
+      const conflicts = await checkStrictDuplicates({
+        name: data.name !== undefined ? data.name : existing.name,
+        fullName1C: data.fullName1C !== undefined ? data.fullName1C : existing.fullName1C,
+        article: data.article !== undefined ? data.article : existing.article,
+        barcode: data.barcode !== undefined ? data.barcode : existing.barcode,
+        excludeDraftId: id
+      });
+      if (conflicts.length > 0) {
+        return res.status(409).json({
+          error: conflicts[0].message,
+          conflicts
         });
-        if (conflicts.length > 0) {
-          return res.status(409).json({
-            error: conflicts[0].message,
-            conflicts
-          });
-        }
       }
     }
 
+    const updatePayload = {};
+    if (data.name !== undefined) {
+      const trimmedName = String(data.name || '').trim().slice(0, 300);
+      if (!trimmedName) return res.status(400).json({ error: 'Название товара не может быть пустым' });
+      updatePayload.name = trimmedName;
+    }
+    if (data.fullName1C !== undefined) updatePayload.fullName1C = cleanOptStr(data.fullName1C, 400);
+    if (data.brand !== undefined) updatePayload.brand = cleanOptStr(data.brand, 120);
+    if (data.article !== undefined) updatePayload.article = cleanOptStr(data.article, 120);
+    if (data.barcode !== undefined) updatePayload.barcode = cleanOptStr(data.barcode, 64);
+    if (data.unit !== undefined) updatePayload.unit = cleanOptStr(data.unit, 32) || 'шт';
+    if (data.packUnit !== undefined) updatePayload.packUnit = cleanOptStr(data.packUnit, 32);
+    if (data.packQty !== undefined) {
+      const pq = parseOptionalFloat(data.packQty);
+      if (pq !== null && pq > 0) updatePayload.packQty = pq;
+    }
+    if (data.priceIn !== undefined) updatePayload.priceIn = parseOptionalFloat(data.priceIn);
+    if (data.vatRate !== undefined) updatePayload.vatRate = cleanOptStr(data.vatRate, 32) || '20%';
+    if (data.category1C !== undefined) updatePayload.category1C = cleanOptStr(data.category1C, 200);
+    if (data.nomenclatureType !== undefined) updatePayload.nomenclatureType = cleanOptStr(data.nomenclatureType, 64) || 'Товар';
+    if (data.uktzed !== undefined) updatePayload.uktzed = cleanOptStr(data.uktzed, 64);
+    if (data.dk021 !== undefined) updatePayload.dk021 = cleanOptStr(data.dk021, 64);
+    if (data.weightKg !== undefined) updatePayload.weightKg = parseOptionalFloat(data.weightKg);
+    if (data.imageUrl !== undefined) updatePayload.imageUrl = cleanOptStr(data.imageUrl, 500);
+    if (data.description !== undefined) updatePayload.description = cleanOptStr(data.description, 1500);
+    if (data.status !== undefined) updatePayload.status = String(data.status);
+    if (data.duplicateCode1C !== undefined) updatePayload.duplicateCode1C = cleanOptStr(data.duplicateCode1C, 64);
+    if (data.duplicateName1C !== undefined) updatePayload.duplicateName1C = cleanOptStr(data.duplicateName1C, 300);
+
     const item = await prisma.productDraft.update({
       where: { id },
-      data: {
-        ...data,
-        packQty: data.packQty !== undefined ? parseFloat(data.packQty) : undefined,
-        priceIn: data.priceIn !== undefined && data.priceIn !== null ? parseFloat(data.priceIn) : undefined,
-        weightKg: data.weightKg !== undefined && data.weightKg !== null ? parseFloat(data.weightKg) : undefined
-      }
+      data: updatePayload
     });
     res.json(item);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'products/patch', err);
   }
 });
 
 // Delete product draft
-app.delete('/api/products/:id', async (req, res) => {
+app.delete('/api/products/:id', requireUserAuth, async (req, res) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
+      return res.status(400).json({ error: 'Некорректный ID карточки' });
+    }
     await prisma.productDraft.delete({ where: { id } });
     res.json({ ok: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    if (err.code === 'P2025') {
+      return res.status(404).json({ error: 'Карточка не найдена' });
+    }
+    return sendServerError(res, 'products/delete', err);
   }
 });
 
 // Category presets
-app.get('/api/presets', async (req, res) => {
+app.get('/api/presets', requireUserAuth, async (req, res) => {
   try {
     const presets = await prisma.categoryPreset.findMany({ orderBy: { id: 'asc' } });
     res.json(presets);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, 'presets', err);
   }
 });
 
-// 1C integration endpoints (ready for 1C pull-sync & full catalog push)
-app.post('/api/1c/sync-catalog', async (req, res) => {
+// 1C integration endpoints (machine-to-machine auth via ONE_C_SECRET)
+app.post('/api/1c/sync-catalog', require1CAuth, async (req, res) => {
   try {
-    const secret = process.env.ONE_C_SECRET || process.env.SYSTEM_API_SECRET;
-    const hdr = req.headers['x-1c-token'] || req.headers['x-api-key'];
-    if (secret && hdr && hdr !== secret) {
-      return res.status(403).json({ error: 'Invalid 1C token' });
-    }
     const items = Array.isArray(req.body?.items) ? req.body.items : [];
     if (!items.length) return res.status(400).json({ error: 'Empty items array' });
 
-    const mapped = items.map(r => ({
-      code1C: String(r.code1C || r.code || '').trim(),
-      name: String(r.name || '').trim(),
-      article: r.article ? String(r.article).trim() : null,
-      barcode: r.barcode ? String(r.barcode).trim() : null,
-      barcodesJson: Array.isArray(r.barcodes) ? JSON.stringify(r.barcodes) : null,
-      unit: r.unit ? String(r.unit).trim() : null,
-      category: r.category ? String(r.category).trim() : null,
-      assortimentType: r.assortimentType ? String(r.assortimentType).trim() : null,
-      vatRate: r.vatRate ? String(r.vatRate).trim() : null,
-      uktzed: r.uktzed ? String(r.uktzed).trim() : null
+    const mapped = items.slice(0, 50000).map(r => ({
+      code1C: String(r.code1C || r.code || '').trim().slice(0, 64),
+      name: String(r.name || '').trim().slice(0, 400),
+      article: r.article ? String(r.article).trim().slice(0, 120) : null,
+      barcode: r.barcode ? String(r.barcode).trim().slice(0, 64) : null,
+      barcodesJson: Array.isArray(r.barcodes) ? JSON.stringify(r.barcodes).slice(0, 1000) : null,
+      unit: r.unit ? String(r.unit).trim().slice(0, 32) : null,
+      category: r.category ? String(r.category).trim().slice(0, 200) : null,
+      assortimentType: r.assortimentType ? String(r.assortimentType).trim().slice(0, 64) : null,
+      vatRate: r.vatRate ? String(r.vatRate).trim().slice(0, 32) : null,
+      uktzed: r.uktzed ? String(r.uktzed).trim().slice(0, 64) : null
     })).filter(x => x.code1C && x.name);
 
     await prisma.$transaction(async (tx) => {
       await tx.catalog1CCache.deleteMany({});
-      for (let i = 0; i < mapped.length; i += 1000) {
-        await tx.catalog1CCache.createMany({ data: mapped.slice(i, i + 1000), skipDuplicates: true });
+      const chunkSize = 2500;
+      for (let i = 0; i < mapped.length; i += chunkSize) {
+        await tx.catalog1CCache.createMany({ data: mapped.slice(i, i + chunkSize), skipDuplicates: true });
       }
-    });
+    }, { maxWait: 10000, timeout: 60000 });
     await refreshCatalogIndex();
     res.json({ ok: true, syncedCount: mapped.length });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, '1c/sync-catalog', err);
   }
 });
 
-app.get('/api/1c/pending', async (req, res) => {
+app.get('/api/1c/pending', require1CAuth, async (req, res) => {
   try {
     const items = await prisma.productDraft.findMany({
       where: { status: 'ready_for_1c' },
@@ -1050,21 +1331,39 @@ app.get('/api/1c/pending', async (req, res) => {
     });
     res.json(items);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendServerError(res, '1c/pending', err);
   }
 });
 
-app.post('/api/1c/confirm', async (req, res) => {
+app.post('/api/1c/confirm', require1CAuth, async (req, res) => {
   try {
-    const { id, code1C } = req.body;
+    const id = parsePositiveInt(req.body?.id);
+    const code1C = cleanOptStr(req.body?.code1C, 64);
+    if (!id || !code1C) {
+      return res.status(400).json({ error: 'Укажите корректные id и code1C' });
+    }
     const item = await prisma.productDraft.update({
-      where: { id: parseInt(id, 10) },
+      where: { id },
       data: { status: 'synced_1c', code1C }
     });
     res.json(item);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    if (err.code === 'P2025') {
+      return res.status(404).json({ error: 'Карточка не найдена' });
+    }
+    return sendServerError(res, '1c/confirm', err);
   }
+});
+
+// Global error handler (Multer limits, malformed JSON, unexpected errors)
+app.use((err, req, res, next) => {
+  if (err && err.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({ error: 'Файл слишком большой (максимум 15 МБ)' });
+  }
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Некорректный JSON в теле запроса' });
+  }
+  return sendServerError(res, `${req.method} ${req.path}`, err);
 });
 
 // Serve frontend static files
@@ -1076,13 +1375,17 @@ if (fs.existsSync(publicDir)) {
   });
 }
 
-app.listen(PORT, async () => {
-  console.log(`om24-nomenclature listening on port ${PORT}`);
-  await seedDefaults();
-  // Sync from officemanager every 60 minutes
-  if (process.env.OM_DATABASE_URL) {
-    setInterval(() => {
-      syncFromOfficemanager().catch(() => {});
-    }, 60 * 60 * 1000);
-  }
-});
+if (require.main === module) {
+  app.listen(PORT, async () => {
+    console.log(`om24-nomenclature listening on port ${PORT}`);
+    await seedDefaults();
+    // Sync from officemanager every 60 minutes
+    if (process.env.OM_DATABASE_URL) {
+      setInterval(() => {
+        syncFromOfficemanager().catch(() => {});
+      }, 60 * 60 * 1000);
+    }
+  });
+}
+
+module.exports = { app, prisma, seedDefaults, syncFromOfficemanager };
