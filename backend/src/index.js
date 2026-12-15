@@ -14,7 +14,9 @@ const {
   extractFromLine, scrapeProductUrl, parseExcelBuffer, parsePdfBuffer,
   parseImageBuffer, buildExcelExportBuffer, buildXml1C,
   enrichWithLLM, lookupBarcodeOnline, searchWebForProduct, isBlockedDomain,
-  normalizeImageTo500WhiteBg, searchProductImages, assertSafeExternalUrl
+  normalizeImageTo500WhiteBg, searchProductImages, assertSafeExternalUrl,
+  DEFAULT_SITE_FLAGS, sanitizeBrandAndCountry, normalizeAttributesList,
+  buildCharacteristicsHtml, buildApplicationHtml, formatDimensions, resolvePublicImageUrl
 } = require('./parser');
 
 const upload = multer({
@@ -662,24 +664,45 @@ app.post('/api/products/smart-extract', requireUserAuth, heavyLimiter, async (re
       sourceInput: raw,
       name: parsed.name,
       fullName1C: parsed.fullName1C || parsed.name,
+      nameUk: parsed.nameUk || parsed.name,
+      nameRu: parsed.nameRu || parsed.name,
       brand: parsed.brand || '',
+      countryOfOrigin: parsed.countryOfOrigin || '',
       article: parsed.article || '',
+      manufacturerSku: parsed.manufacturerSku || parsed.article || '',
       barcode: parsed.barcode || '',
+      barcodes: Array.isArray(parsed.barcodes) && parsed.barcodes.length
+        ? parsed.barcodes
+        : (parsed.barcode ? [parsed.barcode] : []),
       unit: parsed.unit !== 'шт' ? parsed.unit : (duplicate?.unit || parsed.unit || 'шт'),
       packQty: parsed.packQty || 1,
+      packUnit: parsed.packUnit || '',
+      orderMultiple: parsed.orderMultiple || 1,
+      boxQty: parsed.boxQty ?? null,
       priceIn: parsed.priceIn ?? null,
+      priceSite: parsed.priceSite ?? null,
       vatRate: duplicate?.vatRate || parsed.vatRate || '20%',
       category1C: parsed.category1C || '',
       nomenclatureType: parsed.nomenclatureType || 'Товар',
+      assortimentType: duplicate?.assortimentType || parsed.assortimentType || 'Прайс',
       uktzed: duplicate?.uktzed || parsed.uktzed || '',
       dk021: parsed.dk021 || '',
       weightKg: parsed.weightKg ?? null,
+      dimLength: parsed.dimLength ?? null,
+      dimWidth: parsed.dimWidth ?? null,
+      dimDepth: parsed.dimDepth ?? null,
+      dimUnit: parsed.dimUnit || 'мм',
+      dimensions: formatDimensions(parsed.dimLength, parsed.dimWidth, parsed.dimDepth, parsed.dimUnit || 'мм'),
       imageUrl: finalImageUrl || parsed.imageUrl || '',
       description: parsed.description || '',
+      descriptionUk: parsed.descriptionUk || parsed.description || '',
+      descriptionRu: parsed.descriptionRu || parsed.description || '',
+      applicationHtml: parsed.applicationHtml || '',
+      characteristicsHtml: parsed.characteristicsHtml || buildCharacteristicsHtml(parsed.attributes || []),
+      attributes: normalizeAttributesList(parsed.attributes || []),
+      siteFlags: parsed.siteFlags || { ...DEFAULT_SITE_FLAGS },
       scrapeStatus: parsed.scrapeStatus || null,
       aiEnriched: !!parsed.aiEnriched,
-      packUnit: parsed.packUnit || '',
-      attributes: parsed.attributes || [],
       duplicateMatch: duplicate,
       duplicateMatches,
       confidence: {
@@ -844,6 +867,171 @@ function cleanOptStr(val, maxLen = 500) {
   return s ? s.slice(0, maxLen) : null;
 }
 
+function getPublicBaseUrl(req) {
+  if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/+$/, '');
+  const host = req.get('host');
+  if (host) return `${req.protocol}://${host}`;
+  return 'https://nomenclature.37-60-246-45.nip.io';
+}
+
+function safeParseJson(str, fallback) {
+  if (!str) return fallback;
+  try { return JSON.parse(str); } catch (_) { return fallback; }
+}
+
+function normalizeBarcodesInput(barcodesVal, primaryBarcode) {
+  const list = [];
+  if (Array.isArray(barcodesVal)) {
+    for (const b of barcodesVal) {
+      const s = String(b || '').replace(/\s+/g, '').trim();
+      if (s && !list.includes(s)) list.push(s.slice(0, 64));
+    }
+  } else if (typeof barcodesVal === 'string' && barcodesVal.trim()) {
+    for (const b of barcodesVal.split(/[\s,;]+/)) {
+      const s = b.trim();
+      if (s && !list.includes(s)) list.push(s.slice(0, 64));
+    }
+  }
+  const mainBc = String(primaryBarcode || '').replace(/\s+/g, '').trim();
+  if (mainBc && !list.includes(mainBc)) list.unshift(mainBc);
+  return list.slice(0, 10);
+}
+
+function normalizeSiteFlags(raw) {
+  const base = { ...DEFAULT_SITE_FLAGS };
+  if (raw && typeof raw === 'object') {
+    for (const k of Object.keys(base)) {
+      if (raw[k] !== undefined) base[k] = Boolean(raw[k]);
+    }
+  }
+  return base;
+}
+
+function serializeDraftForUi(p) {
+  const attrs = normalizeAttributesList(safeParseJson(p.attributesJson, []));
+  const barcodes = safeParseJson(p.barcodesJson, p.barcode ? [p.barcode] : []);
+  const siteFlags = normalizeSiteFlags(safeParseJson(p.siteFlagsJson, null));
+  return {
+    ...p,
+    dimensions: formatDimensions(p.dimLength, p.dimWidth, p.dimDepth, p.dimUnit || 'мм'),
+    attributes: attrs,
+    barcodes,
+    siteFlags,
+    characteristicsHtml: p.characteristicsHtml || buildCharacteristicsHtml(attrs)
+  };
+}
+
+function serializeProductFor1C(p, publicBaseUrl = '') {
+  const attrs = normalizeAttributesList(safeParseJson(p.attributesJson, []));
+  const barcodes = normalizeBarcodesInput(safeParseJson(p.barcodesJson, []), p.barcode);
+  const siteFlags = normalizeSiteFlags(safeParseJson(p.siteFlagsJson, null));
+  return {
+    id: p.id,
+    status: p.status,
+    name: p.name,
+    fullName1C: p.fullName1C || p.name,
+    nameUk: p.nameUk || p.name,
+    nameRu: p.nameRu || p.name,
+    brand: p.brand || '',
+    countryOfOrigin: p.countryOfOrigin || '',
+    article: p.article || '',
+    manufacturerSku: p.manufacturerSku || p.article || '',
+    barcode: p.barcode || '',
+    barcodes,
+    category1C: p.category1C || '',
+    nomenclatureType: p.nomenclatureType || 'Товар',
+    assortimentType: p.assortimentType || 'Прайс',
+    unit: p.unit || 'шт',
+    packQty: p.packQty ?? 1,
+    packUnit: p.packUnit || '',
+    orderMultiple: p.orderMultiple ?? 1,
+    boxQty: p.boxQty ?? null,
+    priceIn: p.priceIn ?? null,
+    priceSite: p.priceSite ?? null,
+    vatRate: p.vatRate || '20%',
+    uktzed: p.uktzed || '',
+    dk021: p.dk021 || '',
+    weightKg: p.weightKg ?? null,
+    dimensions: formatDimensions(p.dimLength, p.dimWidth, p.dimDepth, p.dimUnit || 'мм'),
+    imageUrl: resolvePublicImageUrl(p.imageUrl, publicBaseUrl),
+    descriptionUk: p.descriptionUk || p.description || '',
+    descriptionRu: p.descriptionRu || p.description || '',
+    applicationHtml: p.applicationHtml || '',
+    characteristicsHtml: p.characteristicsHtml || buildCharacteristicsHtml(attrs),
+    attributes: attrs,
+    siteFlags,
+    createdByEmail: p.createdByEmail || null,
+    createdByName: p.createdByName || null,
+    createdAt: p.createdAt instanceof Date ? p.createdAt.toISOString() : p.createdAt
+  };
+}
+
+function buildExtendedCreateData(data, { defaultSourceType = 'text', status = 'draft', createdByEmail = null, createdByName = null } = {}) {
+  const name = String(data.name || '').trim().slice(0, 300);
+  const { brand, countryOfOrigin } = sanitizeBrandAndCountry(data.brand, data.countryOfOrigin);
+  const primaryBarcode = cleanOptStr(data.barcode, 64);
+  const barcodes = normalizeBarcodesInput(data.barcodes, primaryBarcode);
+  const attrs = normalizeAttributesList(data.attributes || []);
+  const siteFlags = normalizeSiteFlags(data.siteFlags);
+  const packQtyVal = parseOptionalFloat(data.packQty);
+  const ordMultVal = parsePositiveInt(data.orderMultiple);
+  const boxQtyVal = parsePositiveInt(data.boxQty);
+  const dims = data.dimensions && typeof data.dimensions === 'object' ? data.dimensions : {};
+  const dimLength = parseOptionalFloat(data.dimLength !== undefined ? data.dimLength : dims.length);
+  const dimWidth = parseOptionalFloat(data.dimWidth !== undefined ? data.dimWidth : dims.width);
+  const dimDepth = parseOptionalFloat(data.dimDepth !== undefined ? data.dimDepth : dims.depth);
+  const dimUnit = cleanOptStr(data.dimUnit !== undefined ? data.dimUnit : dims.unit, 16) || 'мм';
+  const appHtml = buildApplicationHtml(data.applicationHtml || data.applicationBullets);
+  const charHtml = cleanOptStr(data.characteristicsHtml, 8000) || buildCharacteristicsHtml(attrs);
+
+  return {
+    sourceType: cleanOptStr(data.sourceType, 32) || defaultSourceType,
+    sourceInput: cleanOptStr(data.sourceInput, 2000),
+    name,
+    fullName1C: cleanOptStr(data.fullName1C, 400) || name,
+    nameUk: cleanOptStr(data.nameUk, 400) || name,
+    nameRu: cleanOptStr(data.nameRu, 400) || name,
+    brand: brand ? brand.slice(0, 120) : null,
+    countryOfOrigin: countryOfOrigin ? countryOfOrigin.slice(0, 120) : null,
+    article: cleanOptStr(data.article, 120),
+    manufacturerSku: cleanOptStr(data.manufacturerSku, 120) || cleanOptStr(data.article, 120),
+    barcode: primaryBarcode,
+    barcodesJson: barcodes.length ? JSON.stringify(barcodes) : null,
+    unit: cleanOptStr(data.unit, 32) || 'шт',
+    packQty: packQtyVal && packQtyVal > 0 ? packQtyVal : 1,
+    packUnit: cleanOptStr(data.packUnit, 32),
+    orderMultiple: ordMultVal || 1,
+    boxQty: boxQtyVal,
+    priceIn: parseOptionalFloat(data.priceIn),
+    priceSite: parseOptionalFloat(data.priceSite),
+    vatRate: cleanOptStr(data.vatRate, 32) || '20%',
+    category1C: cleanOptStr(data.category1C, 200),
+    nomenclatureType: cleanOptStr(data.nomenclatureType, 64) || 'Товар',
+    assortimentType: cleanOptStr(data.assortimentType, 64) || 'Прайс',
+    uktzed: cleanOptStr(data.uktzed, 64),
+    dk021: cleanOptStr(data.dk021, 64),
+    weightKg: parseOptionalFloat(data.weightKg),
+    dimLength,
+    dimWidth,
+    dimDepth,
+    dimUnit,
+    imageUrl: cleanOptStr(data.imageUrl, 500),
+    description: cleanOptStr(data.description, 1500) || cleanOptStr(data.descriptionUk, 1500),
+    descriptionUk: cleanOptStr(data.descriptionUk, 2500),
+    descriptionRu: cleanOptStr(data.descriptionRu, 2500),
+    applicationHtml: appHtml ? appHtml.slice(0, 4000) : null,
+    characteristicsHtml: charHtml ? charHtml.slice(0, 8000) : null,
+    attributesJson: attrs.length ? JSON.stringify(attrs) : null,
+    siteFlagsJson: JSON.stringify(siteFlags),
+    status,
+    duplicateCode1C: cleanOptStr(data.duplicateCode1C, 64),
+    duplicateName1C: cleanOptStr(data.duplicateName1C, 300),
+    confidenceJson: data.confidence ? JSON.stringify(data.confidence).slice(0, 1000) : null,
+    createdByEmail,
+    createdByName
+  };
+}
+
 // Bulk create non-duplicate products
 app.post('/api/products/batch', requireUserAuth, async (req, res) => {
   try {
@@ -871,33 +1059,14 @@ app.post('/api/products/batch', requireUserAuth, async (req, res) => {
         skipped.push({ name: data.name, reason: conflicts[0].message });
         continue;
       }
-      const packQtyVal = parseOptionalFloat(data.packQty);
-      const item = await prisma.productDraft.create({
-        data: {
-          sourceType: cleanOptStr(data.sourceType, 32) || 'file',
-          name: String(data.name).trim().slice(0, 300),
-          fullName1C: String(data.fullName1C || data.name).trim().slice(0, 400),
-          brand: cleanOptStr(data.brand, 120),
-          article: cleanOptStr(data.article, 120),
-          barcode: cleanOptStr(data.barcode, 64),
-          unit: cleanOptStr(data.unit, 32) || 'шт',
-          packUnit: cleanOptStr(data.packUnit, 32),
-          packQty: packQtyVal && packQtyVal > 0 ? packQtyVal : 1,
-          priceIn: parseOptionalFloat(data.priceIn),
-          vatRate: cleanOptStr(data.vatRate, 32) || '20%',
-          category1C: cleanOptStr(data.category1C, 200),
-          nomenclatureType: cleanOptStr(data.nomenclatureType, 64) || 'Товар',
-          uktzed: cleanOptStr(data.uktzed, 64),
-          dk021: cleanOptStr(data.dk021, 64),
-          weightKg: parseOptionalFloat(data.weightKg),
-          imageUrl: cleanOptStr(data.imageUrl, 500),
-          description: cleanOptStr(data.description, 1500),
-          status: safeStatus,
-          createdByEmail,
-          createdByName
-        }
+      const createData = buildExtendedCreateData(data, {
+        defaultSourceType: 'file',
+        status: safeStatus,
+        createdByEmail,
+        createdByName
       });
-      created.push(item);
+      const item = await prisma.productDraft.create({ data: createData });
+      created.push(serializeDraftForUi(item));
     }
 
     res.status(201).json({ createdCount: created.length, skippedCount: skipped.length, created, skipped });
@@ -912,7 +1081,7 @@ app.get('/api/products/export/xlsx', requireUserAuth, async (req, res) => {
     const status = String(req.query.status || 'all');
     const where = status !== 'all' && ALLOWED_FILTER_STATUSES.has(status) ? { status } : {};
     const items = await prisma.productDraft.findMany({ where, orderBy: { createdAt: 'desc' } });
-    const buf = buildExcelExportBuffer(items);
+    const buf = buildExcelExportBuffer(items, getPublicBaseUrl(req));
     const fname = `nomenclature_${new Date().toISOString().slice(0, 10)}.xlsx`;
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${fname}"`);
@@ -927,7 +1096,7 @@ app.get('/api/products/export/xml', requireUserAuth, async (req, res) => {
     const status = String(req.query.status || 'all');
     const where = status !== 'all' && ALLOWED_FILTER_STATUSES.has(status) ? { status } : {};
     const items = await prisma.productDraft.findMany({ where, orderBy: { createdAt: 'desc' } });
-    const xml = buildXml1C(items);
+    const xml = buildXml1C(items, getPublicBaseUrl(req));
     const fname = `nomenclature_1c_${new Date().toISOString().slice(0, 10)}.xml`;
     res.setHeader('Content-Type', 'application/xml; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${fname}"`);
@@ -956,7 +1125,7 @@ app.get('/api/products', requireUserAuth, async (req, res) => {
       where,
       orderBy: { createdAt: 'desc' }
     });
-    res.json(items);
+    res.json(items.map(serializeDraftForUi));
   } catch (err) {
     return sendServerError(res, 'products/list', err);
   }
@@ -1149,37 +1318,14 @@ app.post('/api/products', requireUserAuth, async (req, res) => {
       });
     }
 
-    const packQtyVal = parseOptionalFloat(data.packQty);
-    const item = await prisma.productDraft.create({
-      data: {
-        sourceType: cleanOptStr(data.sourceType, 32) || 'text',
-        sourceInput: cleanOptStr(data.sourceInput, 2000),
-        name,
-        fullName1C: cleanOptStr(data.fullName1C, 400) || name,
-        brand: cleanOptStr(data.brand, 120),
-        article: cleanOptStr(data.article, 120),
-        barcode: cleanOptStr(data.barcode, 64),
-        unit: cleanOptStr(data.unit, 32) || 'шт',
-        packQty: packQtyVal && packQtyVal > 0 ? packQtyVal : 1,
-        packUnit: cleanOptStr(data.packUnit, 32),
-        priceIn: parseOptionalFloat(data.priceIn),
-        vatRate: cleanOptStr(data.vatRate, 32) || '20%',
-        category1C: cleanOptStr(data.category1C, 200),
-        nomenclatureType: cleanOptStr(data.nomenclatureType, 64) || 'Товар',
-        uktzed: cleanOptStr(data.uktzed, 64),
-        dk021: cleanOptStr(data.dk021, 64),
-        weightKg: parseOptionalFloat(data.weightKg),
-        imageUrl: cleanOptStr(data.imageUrl, 500),
-        description: cleanOptStr(data.description, 1500),
-        status,
-        duplicateCode1C: cleanOptStr(data.duplicateCode1C, 64),
-        duplicateName1C: cleanOptStr(data.duplicateName1C, 300),
-        confidenceJson: data.confidence ? JSON.stringify(data.confidence).slice(0, 1000) : null,
-        createdByEmail: cleanOptStr(req.user?.email, 200),
-        createdByName: cleanOptStr(req.user?.name, 200)
-      }
+    const createData = buildExtendedCreateData(data, {
+      defaultSourceType: 'text',
+      status,
+      createdByEmail: cleanOptStr(req.user?.email, 200),
+      createdByName: cleanOptStr(req.user?.name, 200)
     });
-    res.status(201).json(item);
+    const item = await prisma.productDraft.create({ data: createData });
+    res.status(201).json(serializeDraftForUi(item));
   } catch (err) {
     return sendServerError(res, 'products/create', err);
   }
@@ -1231,24 +1377,65 @@ app.patch('/api/products/:id', requireUserAuth, async (req, res) => {
       updatePayload.name = trimmedName;
     }
     if (data.fullName1C !== undefined) updatePayload.fullName1C = cleanOptStr(data.fullName1C, 400);
-    if (data.brand !== undefined) updatePayload.brand = cleanOptStr(data.brand, 120);
+    if (data.nameUk !== undefined) updatePayload.nameUk = cleanOptStr(data.nameUk, 400);
+    if (data.nameRu !== undefined) updatePayload.nameRu = cleanOptStr(data.nameRu, 400);
+    if (data.brand !== undefined || data.countryOfOrigin !== undefined) {
+      const { brand, countryOfOrigin } = sanitizeBrandAndCountry(
+        data.brand !== undefined ? data.brand : existing.brand,
+        data.countryOfOrigin !== undefined ? data.countryOfOrigin : existing.countryOfOrigin
+      );
+      if (data.brand !== undefined) updatePayload.brand = brand ? brand.slice(0, 120) : null;
+      if (data.countryOfOrigin !== undefined || brand !== (data.brand || '')) {
+        updatePayload.countryOfOrigin = countryOfOrigin ? countryOfOrigin.slice(0, 120) : null;
+      }
+    }
     if (data.article !== undefined) updatePayload.article = cleanOptStr(data.article, 120);
+    if (data.manufacturerSku !== undefined) updatePayload.manufacturerSku = cleanOptStr(data.manufacturerSku, 120);
     if (data.barcode !== undefined) updatePayload.barcode = cleanOptStr(data.barcode, 64);
+    if (data.barcodes !== undefined || data.barcode !== undefined) {
+      const bcs = normalizeBarcodesInput(
+        data.barcodes !== undefined ? data.barcodes : safeParseJson(existing.barcodesJson, []),
+        data.barcode !== undefined ? data.barcode : existing.barcode
+      );
+      updatePayload.barcodesJson = bcs.length ? JSON.stringify(bcs) : null;
+    }
     if (data.unit !== undefined) updatePayload.unit = cleanOptStr(data.unit, 32) || 'шт';
     if (data.packUnit !== undefined) updatePayload.packUnit = cleanOptStr(data.packUnit, 32);
     if (data.packQty !== undefined) {
       const pq = parseOptionalFloat(data.packQty);
       if (pq !== null && pq > 0) updatePayload.packQty = pq;
     }
+    if (data.orderMultiple !== undefined) updatePayload.orderMultiple = parsePositiveInt(data.orderMultiple) || 1;
+    if (data.boxQty !== undefined) updatePayload.boxQty = parsePositiveInt(data.boxQty);
     if (data.priceIn !== undefined) updatePayload.priceIn = parseOptionalFloat(data.priceIn);
+    if (data.priceSite !== undefined) updatePayload.priceSite = parseOptionalFloat(data.priceSite);
     if (data.vatRate !== undefined) updatePayload.vatRate = cleanOptStr(data.vatRate, 32) || '20%';
     if (data.category1C !== undefined) updatePayload.category1C = cleanOptStr(data.category1C, 200);
     if (data.nomenclatureType !== undefined) updatePayload.nomenclatureType = cleanOptStr(data.nomenclatureType, 64) || 'Товар';
+    if (data.assortimentType !== undefined) updatePayload.assortimentType = cleanOptStr(data.assortimentType, 64) || 'Прайс';
     if (data.uktzed !== undefined) updatePayload.uktzed = cleanOptStr(data.uktzed, 64);
     if (data.dk021 !== undefined) updatePayload.dk021 = cleanOptStr(data.dk021, 64);
     if (data.weightKg !== undefined) updatePayload.weightKg = parseOptionalFloat(data.weightKg);
+    if (data.dimLength !== undefined) updatePayload.dimLength = parseOptionalFloat(data.dimLength);
+    if (data.dimWidth !== undefined) updatePayload.dimWidth = parseOptionalFloat(data.dimWidth);
+    if (data.dimDepth !== undefined) updatePayload.dimDepth = parseOptionalFloat(data.dimDepth);
+    if (data.dimUnit !== undefined) updatePayload.dimUnit = cleanOptStr(data.dimUnit, 16) || 'мм';
     if (data.imageUrl !== undefined) updatePayload.imageUrl = cleanOptStr(data.imageUrl, 500);
     if (data.description !== undefined) updatePayload.description = cleanOptStr(data.description, 1500);
+    if (data.descriptionUk !== undefined) updatePayload.descriptionUk = cleanOptStr(data.descriptionUk, 2500);
+    if (data.descriptionRu !== undefined) updatePayload.descriptionRu = cleanOptStr(data.descriptionRu, 2500);
+    if (data.applicationHtml !== undefined) {
+      const appHtml = buildApplicationHtml(data.applicationHtml);
+      updatePayload.applicationHtml = appHtml ? appHtml.slice(0, 4000) : null;
+    }
+    if (data.attributes !== undefined) {
+      const attrs = normalizeAttributesList(data.attributes);
+      updatePayload.attributesJson = attrs.length ? JSON.stringify(attrs) : null;
+      updatePayload.characteristicsHtml = attrs.length ? buildCharacteristicsHtml(attrs) : null;
+    }
+    if (data.siteFlags !== undefined) {
+      updatePayload.siteFlagsJson = JSON.stringify(normalizeSiteFlags(data.siteFlags));
+    }
     if (data.status !== undefined) updatePayload.status = String(data.status);
     if (data.duplicateCode1C !== undefined) updatePayload.duplicateCode1C = cleanOptStr(data.duplicateCode1C, 64);
     if (data.duplicateName1C !== undefined) updatePayload.duplicateName1C = cleanOptStr(data.duplicateName1C, 300);
@@ -1257,7 +1444,7 @@ app.patch('/api/products/:id', requireUserAuth, async (req, res) => {
       where: { id },
       data: updatePayload
     });
-    res.json(item);
+    res.json(serializeDraftForUi(item));
   } catch (err) {
     return sendServerError(res, 'products/patch', err);
   }
@@ -1329,7 +1516,8 @@ app.get('/api/1c/pending', require1CAuth, async (req, res) => {
       where: { status: 'ready_for_1c' },
       orderBy: { createdAt: 'asc' }
     });
-    res.json(items);
+    const baseUrl = getPublicBaseUrl(req);
+    res.json(items.map(p => serializeProductFor1C(p, baseUrl)));
   } catch (err) {
     return sendServerError(res, '1c/pending', err);
   }

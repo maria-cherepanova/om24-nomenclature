@@ -8,35 +8,54 @@ generator client {
 }
 
 model ProductDraft {
-  id               Int      @id @default(autoincrement())
-  sourceType       String   @default("text") // url | text | barcode | file
-  sourceInput      String?
-  name             String
-  fullName1C       String?
-  brand            String?
-  article          String?
-  barcode          String?
-  unit             String   @default("шт")
-  packQty          Float    @default(1)
-  packUnit         String?
-  priceIn          Float?
-  vatRate          String   @default("20%")
-  category1C       String?
-  nomenclatureType String   @default("Товар")
-  uktzed           String?
-  dk021            String?
-  weightKg         Float?
-  imageUrl         String?
-  description      String?
-  status           String   @default("draft") // draft | review | ready_for_1c | synced_1c
-  code1C           String?
-  duplicateCode1C  String?
-  duplicateName1C  String?
-  confidenceJson   String?
-  createdByEmail   String?
-  createdByName    String?
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
+  id                  Int      @id @default(autoincrement())
+  sourceType          String   @default("text") // url | text | barcode | file
+  sourceInput         String?
+  name                String
+  fullName1C          String?
+  nameUk              String?
+  nameRu              String?
+  brand               String?
+  countryOfOrigin     String?
+  article             String?
+  manufacturerSku     String?
+  barcode             String?
+  barcodesJson        String?
+  unit                String   @default("шт")
+  packQty             Float    @default(1)
+  packUnit            String?
+  orderMultiple       Int      @default(1)
+  boxQty              Int?
+  priceIn             Float?
+  priceSite           Float?
+  vatRate             String   @default("20%")
+  category1C          String?
+  nomenclatureType    String   @default("Товар")
+  assortimentType     String   @default("Прайс")
+  uktzed              String?
+  dk021               String?
+  weightKg            Float?
+  dimLength           Float?
+  dimWidth            Float?
+  dimDepth            Float?
+  dimUnit             String   @default("мм")
+  imageUrl            String?
+  description         String?
+  descriptionUk       String?
+  descriptionRu       String?
+  applicationHtml     String?
+  characteristicsHtml String?
+  attributesJson      String?
+  siteFlagsJson       String?
+  status              String   @default("draft") // draft | review | ready_for_1c | synced_1c
+  code1C              String?
+  duplicateCode1C     String?
+  duplicateName1C     String?
+  confidenceJson      String?
+  createdByEmail      String?
+  createdByName       String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
 
   @@index([status])
   @@index([article])

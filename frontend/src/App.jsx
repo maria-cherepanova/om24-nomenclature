@@ -107,7 +107,26 @@ const TRANSLATIONS = {
     findingPhotoBtn: 'Ищу фото...',
     uploadPhotoBtn: 'Загрузить с ПК',
     processPhotoBtn: 'В 500×500',
-    processingPhoto: 'Обработка...'
+    processingPhoto: 'Обработка...',
+    siteSection: 'Для сайта OM24 (UA/RU, характеристики, флаги)',
+    techSection: 'Логистика и коды (ДК 021, вес, габариты, ящик)',
+    countryLabel: 'Страна производства',
+    mfgSkuLabel: 'Артикул производителя',
+    priceSiteLabel: 'Цена сайта (ориентир), грн',
+    assortimentLabel: 'Тип ассортимента',
+    nomTypeLabel: 'Вид номенклатуры',
+    boxQtyLabel: 'В ящике, шт',
+    orderMultipleLabel: 'Кратность заказа',
+    extraBarcodesLabel: 'Доп. штрихкоды (через запятую)',
+    dimsLabel: 'Габариты Д × Ш × В (мм)',
+    attrsLabel: 'Характеристики для фильтров',
+    addAttrBtn: '+ Характеристика',
+    flagsLabel: 'Флаги на витрине',
+    nameLangLabel: 'Название для сайта',
+    descLangLabel: 'Описание для сайта',
+    appLangLabel: 'Применение (каждый пункт с новой строки)',
+    readinessLabel: 'Готовность:',
+    autoCountLabel: 'авто'
   },
   ua: {
     title: 'Створення товарів (1С)',
@@ -210,29 +229,93 @@ const TRANSLATIONS = {
     findingPhotoBtn: 'Шукаю фото...',
     uploadPhotoBtn: 'Завантажити з ПК',
     processPhotoBtn: 'У 500×500',
-    processingPhoto: 'Обробка...'
+    processingPhoto: 'Обробка...',
+    siteSection: 'Для сайту OM24 (UA/RU, характеристики, прапорці)',
+    techSection: 'Логістика та коди (ДК 021, вага, габарити, ящик)',
+    countryLabel: 'Країна виробництва',
+    mfgSkuLabel: 'Артикул виробника',
+    priceSiteLabel: 'Ціна сайту (орієнтир), грн',
+    assortimentLabel: 'Тип асортименту',
+    nomTypeLabel: 'Вид номенклатури',
+    boxQtyLabel: 'У ящику, шт',
+    orderMultipleLabel: 'Кратність замовлення',
+    extraBarcodesLabel: 'Дод. штрихкоди (через кому)',
+    dimsLabel: 'Габарити Д × Ш × В (мм)',
+    attrsLabel: 'Характеристики для фільтрів',
+    addAttrBtn: '+ Характеристика',
+    flagsLabel: 'Прапорці на вітрині',
+    nameLangLabel: 'Назва для сайту',
+    descLangLabel: 'Опис для сайту',
+    appLangLabel: 'Застосування (кожен пункт з нового рядка)',
+    readinessLabel: 'Готовність:',
+    autoCountLabel: 'авто'
   }
 };
+
+const DEFAULT_SITE_FLAGS = {
+  inStock: true,
+  onOrder: false,
+  bestseller: false,
+  wholesaleCheaper: false,
+  nicePrice: false,
+  prof: false
+};
+
+const UNIT_OPTIONS = [
+  'шт', 'уп.', 'пач', 'рул', 'кг', 'л', 'набір', 'пар', 'міш', 'пак', 'паков', 'пог.м', 'ящ', '100 шт', 'уп', 'кор'
+];
+
+function htmlListToLines(html) {
+  const s = String(html || '').trim();
+  if (!s) return '';
+  if (!s.includes('<')) return s;
+  return s
+    .replace(/<\/li>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean)
+    .join('\n');
+}
 
 const EMPTY_FORM = {
   sourceType: 'text',
   sourceInput: '',
   name: '',
   fullName1C: '',
+  nameUk: '',
+  nameRu: '',
   brand: '',
+  countryOfOrigin: '',
   article: '',
+  manufacturerSku: '',
   barcode: '',
+  barcodesText: '',
   unit: 'шт',
   packUnit: '',
   packQty: 1,
+  orderMultiple: 1,
+  boxQty: '',
   priceIn: '',
+  priceSite: '',
   vatRate: '20%',
   category1C: '',
   nomenclatureType: 'Товар',
+  assortimentType: 'Прайс',
   uktzed: '',
   dk021: '',
   weightKg: '',
+  dimLength: '',
+  dimWidth: '',
+  dimDepth: '',
+  dimUnit: 'мм',
+  imageUrl: '',
   description: '',
+  descriptionUk: '',
+  descriptionRu: '',
+  applicationText: '',
+  attributes: [],
+  siteFlags: { ...DEFAULT_SITE_FLAGS },
   duplicateMatch: null,
   duplicateMatches: [],
   confidence: {}
@@ -292,6 +375,8 @@ export default function App() {
   const [extracting, setExtracting] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
   const [showTechFields, setShowTechFields] = useState(false);
+  const [showSiteFields, setShowSiteFields] = useState(false);
+  const [siteLangTab, setSiteLangTab] = useState('ua');
   const [products, setProducts] = useState([]);
   const [presets, setPresets] = useState([]);
   const [statusFilter, setStatusFilter] = useState('all');
@@ -524,11 +609,22 @@ export default function App() {
       });
       if (res.ok) {
         const data = await res.json();
+        const extraBcs = Array.isArray(data.barcodes) ? data.barcodes.filter(b => b && b !== data.barcode) : [];
         setForm({
           ...EMPTY_FORM,
           ...data,
           priceIn: data.priceIn ?? '',
-          weightKg: data.weightKg ?? ''
+          priceSite: data.priceSite ?? '',
+          weightKg: data.weightKg ?? '',
+          boxQty: data.boxQty ?? '',
+          orderMultiple: data.orderMultiple || 1,
+          dimLength: data.dimLength ?? '',
+          dimWidth: data.dimWidth ?? '',
+          dimDepth: data.dimDepth ?? '',
+          barcodesText: extraBcs.join(', '),
+          applicationText: htmlListToLines(data.applicationHtml),
+          attributes: Array.isArray(data.attributes) ? data.attributes : [],
+          siteFlags: { ...DEFAULT_SITE_FLAGS, ...(data.siteFlags || {}) }
         });
         if (data.duplicateMatches) {
           setLiveMatches(data.duplicateMatches);
@@ -562,26 +658,51 @@ export default function App() {
     try {
       const url = editingId ? `/api/products/${editingId}` : '/api/products';
       const method = editingId ? 'PATCH' : 'POST';
-      const payload = editingId ? {
+      const extraBarcodes = String(form.barcodesText || '')
+        .split(/[\s,;]+/)
+        .map(s => s.trim())
+        .filter(Boolean);
+      const allBarcodes = Array.from(new Set([form.barcode?.trim(), ...extraBarcodes].filter(Boolean)));
+      const commonPayload = {
         name: form.name,
         fullName1C: form.fullName1C,
+        nameUk: form.nameUk || form.name,
+        nameRu: form.nameRu || form.name,
         brand: form.brand,
+        countryOfOrigin: form.countryOfOrigin || '',
         article: form.article,
+        manufacturerSku: form.manufacturerSku || form.article || '',
         barcode: form.barcode,
+        barcodes: allBarcodes,
         unit: form.unit,
         packUnit: form.packUnit || null,
         packQty: form.packQty,
+        orderMultiple: form.orderMultiple || 1,
+        boxQty: form.boxQty || null,
         priceIn: form.priceIn || null,
+        priceSite: form.priceSite || null,
         vatRate: form.vatRate,
         category1C: form.category1C,
+        nomenclatureType: form.nomenclatureType || 'Товар',
+        assortimentType: form.assortimentType || 'Прайс',
         uktzed: form.uktzed,
         dk021: form.dk021,
         weightKg: form.weightKg || null,
+        dimLength: form.dimLength || null,
+        dimWidth: form.dimWidth || null,
+        dimDepth: form.dimDepth || null,
+        dimUnit: form.dimUnit || 'мм',
         imageUrl: form.imageUrl || null,
+        descriptionUk: form.descriptionUk || '',
+        descriptionRu: form.descriptionRu || '',
+        applicationHtml: form.applicationText || '',
+        attributes: form.attributes || [],
+        siteFlags: form.siteFlags || { ...DEFAULT_SITE_FLAGS },
         status: targetStatus
-      } : {
+      };
+      const payload = editingId ? commonPayload : {
         ...form,
-        status: targetStatus,
+        ...commonPayload,
         duplicateCode1C: form.duplicateMatch?.code1C || null,
         duplicateName1C: form.duplicateMatch?.name || null,
         createdByEmail: user?.email || null,
@@ -614,23 +735,43 @@ export default function App() {
 
   const startEditingProduct = (p) => {
     setEditingId(p.id);
+    const bcs = Array.isArray(p.barcodes) ? p.barcodes.filter(b => b && b !== p.barcode) : [];
     setForm({
       ...EMPTY_FORM,
       name: p.name || '',
       fullName1C: p.fullName1C || '',
+      nameUk: p.nameUk || p.name || '',
+      nameRu: p.nameRu || p.name || '',
       brand: p.brand || '',
+      countryOfOrigin: p.countryOfOrigin || '',
       article: p.article || '',
+      manufacturerSku: p.manufacturerSku || '',
       barcode: p.barcode || '',
+      barcodesText: bcs.join(', '),
       unit: p.unit || 'шт',
       packUnit: p.packUnit || '',
       packQty: p.packQty || 1,
+      orderMultiple: p.orderMultiple || 1,
+      boxQty: p.boxQty ?? '',
       priceIn: p.priceIn ?? '',
+      priceSite: p.priceSite ?? '',
       vatRate: p.vatRate || '20%',
       category1C: p.category1C || '',
+      nomenclatureType: p.nomenclatureType || 'Товар',
+      assortimentType: p.assortimentType || 'Прайс',
       uktzed: p.uktzed || '',
       dk021: p.dk021 || '',
       weightKg: p.weightKg ?? '',
-      imageUrl: p.imageUrl || ''
+      dimLength: p.dimLength ?? '',
+      dimWidth: p.dimWidth ?? '',
+      dimDepth: p.dimDepth ?? '',
+      dimUnit: p.dimUnit || 'мм',
+      imageUrl: p.imageUrl || '',
+      descriptionUk: p.descriptionUk || '',
+      descriptionRu: p.descriptionRu || '',
+      applicationText: htmlListToLines(p.applicationHtml),
+      attributes: Array.isArray(p.attributes) ? p.attributes : [],
+      siteFlags: { ...DEFAULT_SITE_FLAGS, ...(p.siteFlags || {}) }
     });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -1253,7 +1394,10 @@ export default function App() {
               {form.attributes?.length > 0 && (
                 <div className="chips" style={{ marginTop: 6 }}>
                   {form.attributes.map((a, i) => (
-                    <span key={i} className="badge badge-neutral">{a.label}: <strong>{a.value}</strong></span>
+                    <span key={i} className="badge badge-neutral">
+                      {(language === 'ua' ? (a.nameUk || a.nameRu || a.label) : (a.nameRu || a.nameUk || a.label))}:{' '}
+                      <strong>{language === 'ua' ? (a.valueUk || a.valueRu || a.value) : (a.valueRu || a.valueUk || a.value)}</strong>
+                    </span>
                   ))}
                 </div>
               )}
@@ -1282,13 +1426,12 @@ export default function App() {
             <div className="field">
               <label className="field-label"><span>{t.unitLabel}</span>{renderConfidence('unit')}</label>
               <select className="select" value={form.unit} onChange={e => setForm({ ...form, unit: e.target.value })}>
-                <option value="шт">шт</option>
-                <option value="пач">пач</option>
-                <option value="уп">уп</option>
-                <option value="рул">рул</option>
-                <option value="кор">кор</option>
-                <option value="л">л</option>
-                <option value="кг">кг</option>
+                {UNIT_OPTIONS.map(u => (
+                  <option key={u} value={u}>{u}</option>
+                ))}
+                {form.unit && !UNIT_OPTIONS.includes(form.unit) && (
+                  <option value={form.unit}>{form.unit}</option>
+                )}
               </select>
             </div>
 
@@ -1390,27 +1533,263 @@ export default function App() {
             </div>
           </div>
 
-          <button
-            className="btn btn-sm"
-            style={{ marginTop: 12 }}
-            onClick={() => setShowTechFields(s => !s)}
-          >
-            {showTechFields ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-            {t.extraReqs}
-          </button>
-
-          {showTechFields && (
-            <div className="field-grid" style={{ marginTop: 12 }}>
-              <div className="field">
-                <label className="field-label"><span>{t.dk021}</span></label>
-                <input className="input" value={form.dk021} onChange={e => setForm({ ...form, dk021: e.target.value })} placeholder="30197630-1" />
-              </div>
-              <div className="field">
-                <label className="field-label"><span>{t.weightKg}</span></label>
-                <input className="input" type="number" step="0.01" value={form.weightKg} onChange={e => setForm({ ...form, weightKg: e.target.value })} placeholder="0.00" />
-              </div>
+          {/* Accordion 1: OM24 Site Data (collapsed by default) */}
+          <div style={{ marginTop: 12, border: '1px solid var(--border)', borderRadius: 10, padding: '8px 10px', background: 'var(--surface-alt)' }}>
+            <div
+              onClick={() => setShowSiteFields(s => !s)}
+              style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer', gap: 8 }}
+            >
+              <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600 }}>
+                {showSiteFields ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                {t.siteSection}
+              </span>
+              <span className={`badge ${(form.nameUk || form.descriptionUk || (form.attributes?.length > 0)) ? 'badge-high' : 'badge-neutral'}`} style={{ fontSize: 11 }}>
+                {form.nameUk && form.nameRu ? 'UA/RU ✓' : 'UA/RU'} · {form.attributes?.length || 0} {t.autoCountLabel}
+              </span>
             </div>
-          )}
+
+            {showSiteFields && (
+              <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${siteLangTab === 'ua' ? 'btn-primary' : ''}`}
+                    onClick={() => setSiteLangTab('ua')}
+                  >
+                    UA (uk-ua)
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${siteLangTab === 'ru' ? 'btn-primary' : ''}`}
+                    onClick={() => setSiteLangTab('ru')}
+                  >
+                    RU (ru-ru)
+                  </button>
+                </div>
+
+                <div className="field">
+                  <label className="field-label"><span>{t.nameLangLabel} ({siteLangTab.toUpperCase()})</span></label>
+                  <input
+                    className="input"
+                    value={siteLangTab === 'ua' ? (form.nameUk || '') : (form.nameRu || '')}
+                    onChange={e => setForm(f => siteLangTab === 'ua' ? { ...f, nameUk: e.target.value } : { ...f, nameRu: e.target.value })}
+                    placeholder={form.name || t.workNamePh}
+                  />
+                </div>
+
+                <div className="field">
+                  <label className="field-label"><span>{t.descLangLabel} ({siteLangTab.toUpperCase()})</span></label>
+                  <textarea
+                    className="input"
+                    rows={2}
+                    style={{ resize: 'vertical', fontFamily: 'inherit' }}
+                    value={siteLangTab === 'ua' ? (form.descriptionUk || '') : (form.descriptionRu || '')}
+                    onChange={e => setForm(f => siteLangTab === 'ua' ? { ...f, descriptionUk: e.target.value } : { ...f, descriptionRu: e.target.value })}
+                  />
+                </div>
+
+                <div className="field">
+                  <label className="field-label"><span>{t.appLangLabel}</span></label>
+                  <textarea
+                    className="input"
+                    rows={2}
+                    style={{ resize: 'vertical', fontFamily: 'inherit' }}
+                    value={form.applicationText || ''}
+                    onChange={e => setForm({ ...form, applicationText: e.target.value })}
+                  />
+                </div>
+
+                <div className="field-grid">
+                  <div className="field">
+                    <label className="field-label"><span>{t.countryLabel}</span></label>
+                    <input className="input" value={form.countryOfOrigin || ''} onChange={e => setForm({ ...form, countryOfOrigin: e.target.value })} placeholder="Україна" />
+                  </div>
+                  <div className="field">
+                    <label className="field-label"><span>{t.mfgSkuLabel}</span></label>
+                    <input className="input" value={form.manufacturerSku || ''} onChange={e => setForm({ ...form, manufacturerSku: e.target.value })} placeholder={form.article || 'SKU'} />
+                  </div>
+                  <div className="field">
+                    <label className="field-label"><span>{t.priceSiteLabel}</span></label>
+                    <input className="input" type="number" step="0.01" value={form.priceSite ?? ''} onChange={e => setForm({ ...form, priceSite: e.target.value })} placeholder="0.00" />
+                  </div>
+                  <div className="field">
+                    <label className="field-label"><span>{t.assortimentLabel}</span></label>
+                    <select className="select" value={form.assortimentType || 'Прайс'} onChange={e => setForm({ ...form, assortimentType: e.target.value })}>
+                      <option value="Прайс">Прайс</option>
+                      <option value="Спецпозиция">Спецпозиция</option>
+                      <option value="Под заказ">Под заказ</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Editable Attributes List */}
+                <div className="field">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                    <span className="field-label" style={{ margin: 0 }}>{t.attrsLabel} ({form.attributes?.length || 0})</span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setForm(f => ({
+                        ...f,
+                        attributes: [...(f.attributes || []), { nameUk: '', nameRu: '', valueUk: '', valueRu: '' }]
+                      }))}
+                    >
+                      {t.addAttrBtn}
+                    </button>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {(form.attributes || []).map((attr, idx) => (
+                      <div key={idx} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 28px', gap: 6, alignItems: 'center' }}>
+                        <input
+                          className="input"
+                          style={{ fontSize: 12, padding: '5px 8px' }}
+                          placeholder="Параметр"
+                          value={siteLangTab === 'ua' ? (attr.nameUk || '') : (attr.nameRu || attr.nameUk || '')}
+                          onChange={e => {
+                            const val = e.target.value;
+                            setForm(f => {
+                              const next = [...(f.attributes || [])];
+                              next[idx] = siteLangTab === 'ua'
+                                ? { ...next[idx], nameUk: val, nameRu: next[idx].nameRu || val }
+                                : { ...next[idx], nameRu: val, nameUk: next[idx].nameUk || val };
+                              return { ...f, attributes: next };
+                            });
+                          }}
+                        />
+                        <input
+                          className="input"
+                          style={{ fontSize: 12, padding: '5px 8px' }}
+                          placeholder="Значение"
+                          value={siteLangTab === 'ua' ? (attr.valueUk || '') : (attr.valueRu || attr.valueUk || '')}
+                          onChange={e => {
+                            const val = e.target.value;
+                            setForm(f => {
+                              const next = [...(f.attributes || [])];
+                              next[idx] = siteLangTab === 'ua'
+                                ? { ...next[idx], valueUk: val, valueRu: next[idx].valueRu || val }
+                                : { ...next[idx], valueRu: val, valueUk: next[idx].valueUk || val };
+                              return { ...f, attributes: next };
+                            });
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ padding: 4 }}
+                          onClick={() => setForm(f => ({
+                            ...f,
+                            attributes: (f.attributes || []).filter((_, i) => i !== idx)
+                          }))}
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Storefront Flags */}
+                <div className="field">
+                  <span className="field-label">{t.flagsLabel}</span>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 14px', fontSize: 12.5 }}>
+                    {[
+                      ['inStock', language === 'ua' ? 'В наявності' : 'В наличии'],
+                      ['onOrder', language === 'ua' ? 'Під замовлення' : 'Под заказ'],
+                      ['bestseller', language === 'ua' ? 'Лідер продажів' : 'Лидер продаж'],
+                      ['wholesaleCheaper', language === 'ua' ? 'Оптом дешевше' : 'Оптом дешевле'],
+                      ['nicePrice', language === 'ua' ? 'Гарна ціна' : 'Красивая цена'],
+                      ['prof', 'Проф']
+                    ].map(([fk, flabel]) => (
+                      <label key={fk} style={{ display: 'flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={!!form.siteFlags?.[fk]}
+                          onChange={e => setForm(f => ({
+                            ...f,
+                            siteFlags: { ...DEFAULT_SITE_FLAGS, ...(f.siteFlags || {}), [fk]: e.target.checked }
+                          }))}
+                        />
+                        {flabel}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Accordion 2: Logistics & Codes (collapsed by default) */}
+          <div style={{ marginTop: 8, border: '1px solid var(--border)', borderRadius: 10, padding: '8px 10px', background: 'var(--surface-alt)' }}>
+            <div
+              onClick={() => setShowTechFields(s => !s)}
+              style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer', gap: 8 }}
+            >
+              <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600 }}>
+                {showTechFields ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                {t.techSection}
+              </span>
+              <span className="badge badge-neutral" style={{ fontSize: 11 }}>
+                {form.dk021 || form.weightKg || form.boxQty ? '✓' : '—'}
+              </span>
+            </div>
+
+            {showTechFields && (
+              <div className="field-grid" style={{ marginTop: 12 }}>
+                <div className="field">
+                  <label className="field-label"><span>{t.nomTypeLabel}</span></label>
+                  <select className="select" value={form.nomenclatureType || 'Товар'} onChange={e => setForm({ ...form, nomenclatureType: e.target.value })}>
+                    <option value="Товар">Товар</option>
+                    <option value="МНМА">МНМА</option>
+                    <option value="Услуга">Услуга</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label className="field-label"><span>{t.dk021}</span></label>
+                  <input className="input" value={form.dk021} onChange={e => setForm({ ...form, dk021: e.target.value })} placeholder="30197630-1" />
+                </div>
+                <div className="field">
+                  <label className="field-label"><span>{t.weightKg}</span></label>
+                  <input className="input" type="number" step="0.001" value={form.weightKg} onChange={e => setForm({ ...form, weightKg: e.target.value })} placeholder="0.000" />
+                </div>
+                <div className="field">
+                  <label className="field-label"><span>{t.boxQtyLabel}</span></label>
+                  <input className="input" type="number" min="1" value={form.boxQty ?? ''} onChange={e => setForm({ ...form, boxQty: e.target.value })} placeholder="24" />
+                </div>
+                <div className="field">
+                  <label className="field-label"><span>{t.orderMultipleLabel}</span></label>
+                  <input className="input" type="number" min="1" value={form.orderMultiple ?? 1} onChange={e => setForm({ ...form, orderMultiple: e.target.value })} />
+                </div>
+                <div className="field">
+                  <label className="field-label"><span>{t.extraBarcodesLabel}</span></label>
+                  <input className="input" value={form.barcodesText || ''} onChange={e => setForm({ ...form, barcodesText: e.target.value })} placeholder="482..., 482..." />
+                </div>
+                <div className="field full">
+                  <label className="field-label"><span>{t.dimsLabel}</span></label>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 6 }}>
+                    <input className="input" type="number" step="0.1" placeholder="Д" value={form.dimLength ?? ''} onChange={e => setForm({ ...form, dimLength: e.target.value })} />
+                    <input className="input" type="number" step="0.1" placeholder="Ш" value={form.dimWidth ?? ''} onChange={e => setForm({ ...form, dimWidth: e.target.value })} />
+                    <input className="input" type="number" step="0.1" placeholder="В" value={form.dimDepth ?? ''} onChange={e => setForm({ ...form, dimDepth: e.target.value })} />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Completeness Status Strip */}
+          <div style={{ marginTop: 12, fontSize: 12, color: 'var(--text-muted)', display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+            <strong>{t.readinessLabel}</strong>
+            <span style={{ color: form.name && form.category1C ? 'var(--success)' : 'inherit' }}>
+              1С {form.name && form.category1C ? '✓' : '○'}
+            </span>
+            <span>·</span>
+            <span style={{ color: form.imageUrl ? 'var(--success)' : 'var(--warning)' }}>
+              Фото 500×500 {form.imageUrl ? '✓' : '○'}
+            </span>
+            <span>·</span>
+            <span style={{ color: (form.nameUk && (form.descriptionUk || form.attributes?.length > 0)) ? 'var(--success)' : 'inherit' }}>
+              OM24 ({form.nameUk && form.nameRu ? 'UA/RU ✓' : 'UA/RU ○'} · {form.attributes?.length || 0} хар-к)
+            </span>
+          </div>
 
           {strictConflicts.length > 0 && (
             <div style={{ marginTop: 14, padding: '10px 12px', borderRadius: 8, background: 'var(--danger-soft)', border: '1px solid var(--danger)', color: 'var(--danger)', fontSize: 13 }}>

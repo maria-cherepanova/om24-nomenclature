@@ -148,26 +148,160 @@ const KNOWN_BRANDS = [
   'Mercator', 'Nitrylex', 'Optimum', 'Kleenex', 'Tork', 'BuroMax', 'Buromax',
   'Axent', 'Economix', 'Norma', 'Monarch', 'ErichKrause', 'Koh-i-Noor',
   'Bic', 'Pilot', 'Stabilo', 'Schneider', '3M', 'Post-it', 'Scotch',
-  'Dolphin', 'Gala', 'Fairy', 'Domestos', 'Cif', 'Selpak', 'Ruta', 'Zewa'
+  'Dolphin', 'Gala', 'Fairy', 'Domestos', 'Cif', 'Selpak', 'Ruta', 'Zewa', 'ZiBi'
 ];
+
+const COUNTRY_NON_BRANDS = new Set([
+  'україна', 'украина', 'китай', 'імпорт', 'импорт', 'туреччина', 'турция',
+  'польща', 'польша', 'італія', 'италия', 'узбекистан', 'болгарія', 'болгария',
+  'німеччина', 'германия', 'франція', 'франция', 'чехія', 'чехия', 'без тм', 'none', '-'
+]);
+
+const DEFAULT_SITE_FLAGS = {
+  inStock: true,
+  onOrder: false,
+  bestseller: false,
+  wholesaleCheaper: false,
+  nicePrice: false,
+  prof: false
+};
+
+function escapeHtmlBasic(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function sanitizeBrandAndCountry(brand, country) {
+  let cleanBrand = String(brand || '').trim();
+  let cleanCountry = String(country || '').trim();
+  if (cleanBrand && COUNTRY_NON_BRANDS.has(cleanBrand.toLowerCase())) {
+    if (!cleanCountry && !cleanBrand.toLowerCase().includes('без тм')) {
+      cleanCountry = cleanBrand;
+    }
+    cleanBrand = '';
+  }
+  return { brand: cleanBrand, countryOfOrigin: cleanCountry };
+}
+
+function normalizeAttrValue(nameUk, rawVal) {
+  let v = String(rawVal || '').replace(/\s+/g, ' ').trim();
+  if (!v || v === '0' || v === '0.000' || v === '-' || v === '—') return '';
+  const n = String(nameUk || '').toLowerCase();
+  if (n.includes('щільність') || n.includes('плотность')) {
+    v = v.replace(/(\d)\s*(?:г\/м2|гр\/м[²2]?)/gi, '$1 г/м²');
+  }
+  if (n.includes('розмір') || n.includes('размер') || n.includes('формат') || n.includes('габарит')) {
+    v = v.replace(/(\d)\s*[xх*]\s*(\d)/gi, '$1×$2');
+  }
+  return v.slice(0, 180);
+}
+
+function normalizeAttributesList(rawAttrs) {
+  if (!Array.isArray(rawAttrs)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of rawAttrs) {
+    if (!item || typeof item !== 'object') continue;
+    const nameUk = String(item.nameUk || item.name || item.label || item.nameRu || '').trim().slice(0, 64);
+    const nameRu = String(item.nameRu || item.name || item.label || nameUk).trim().slice(0, 64);
+    const rawValUk = item.valueUk !== undefined ? item.valueUk : item.value;
+    const rawValRu = item.valueRu !== undefined ? item.valueRu : rawValUk;
+    const valueUk = normalizeAttrValue(nameUk, rawValUk);
+    const valueRu = normalizeAttrValue(nameRu, rawValRu || valueUk) || valueUk;
+    if (!nameUk || !valueUk) continue;
+    const key = nameUk.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ nameUk, nameRu, valueUk, valueRu });
+    if (out.length >= 25) break;
+  }
+  return out;
+}
+
+function buildCharacteristicsHtml(attributes) {
+  const list = normalizeAttributesList(attributes);
+  if (!list.length) return '';
+  const rows = list.map(a => `<tr><td>${escapeHtmlBasic(a.nameUk)}</td><td>${escapeHtmlBasic(a.valueUk)}</td></tr>`).join('');
+  return `<table>${rows}</table>`;
+}
+
+function buildApplicationHtml(input) {
+  if (!input) return '';
+  if (Array.isArray(input)) {
+    const items = input.map(s => String(s || '').trim()).filter(Boolean).slice(0, 8);
+    if (!items.length) return '';
+    return `<ul>${items.map(s => `<li>${escapeHtmlBasic(s)}</li>`).join('')}</ul>`;
+  }
+  const str = String(input).trim();
+  if (!str) return '';
+  if (str.startsWith('<ul')) return str;
+  const lines = str.split(/\r?\n/).map(s => s.replace(/^[-•*]\s*/, '').trim()).filter(Boolean).slice(0, 8);
+  if (!lines.length) return '';
+  return `<ul>${lines.map(s => `<li>${escapeHtmlBasic(s)}</li>`).join('')}</ul>`;
+}
+
+function formatDimensions(length, width, depth, unit = 'мм') {
+  const l = length !== null && length !== undefined && length !== '' ? parseFloat(length) : null;
+  const w = width !== null && width !== undefined && width !== '' ? parseFloat(width) : null;
+  const d = depth !== null && depth !== undefined && depth !== '' ? parseFloat(depth) : null;
+  const hasAny = Number.isFinite(l) || Number.isFinite(w) || Number.isFinite(d);
+  if (!hasAny) return null;
+  const safeUnit = String(unit || 'мм').trim() || 'мм';
+  const parts = [Number.isFinite(l) ? l : null, Number.isFinite(w) ? w : null, Number.isFinite(d) ? d : null].filter(x => x !== null);
+  return {
+    length: Number.isFinite(l) ? l : null,
+    width: Number.isFinite(w) ? w : null,
+    depth: Number.isFinite(d) ? d : null,
+    unit: safeUnit,
+    formatted: parts.length ? `${parts.join('×')} ${safeUnit}` : ''
+  };
+}
 
 function extractAttributes(text) {
   const raw = String(text || '');
   const attrs = [];
-  const fmt = raw.match(/\b(A[3-6]|А[3-6])\b/i);
-  if (fmt) attrs.push({ label: 'Формат', value: fmt[1].toUpperCase().replace('А', 'A') });
+  const fmt = raw.match(/(?:^|[^\p{L}\p{N}])(A[3-6]|А[3-6])(?=$|[^\p{L}\p{N}])/iu);
+  if (fmt) {
+    const v = fmt[1].toUpperCase().replace('А', 'A');
+    attrs.push({ nameUk: 'Формат', nameRu: 'Формат', valueUk: v, valueRu: v });
+  }
 
   const dens = raw.match(/(\d{2,3}\s*(?:г\/м[²2]?|гр\/м[²2]?|мкм))/i);
-  if (dens) attrs.push({ label: 'Плотность', value: dens[1] });
+  if (dens) {
+    const v = normalizeAttrValue('Щільність', dens[1]);
+    attrs.push({ nameUk: 'Щільність', nameRu: 'Плотность', valueUk: v, valueRu: v });
+  }
 
-  const vol = raw.match(/\b(\d+(?:[.,]\d+)?\s*(?:мл|л|г|кг|арк|лист|шт))\b/i);
-  if (vol) attrs.push({ label: 'Фасовка/Объём', value: vol[1] });
+  const vol = raw.match(/(?:^|[^\p{L}\p{N}])(\d+(?:[.,]\d+)?\s*(?:мл|л))(?=$|[^\p{L}\p{N}])/iu);
+  if (vol) {
+    attrs.push({ nameUk: "Об'єм", nameRu: 'Объём', valueUk: vol[1], valueRu: vol[1] });
+  }
 
-  const size = raw.match(/\b(XS|S|M|L|XL|XXL)\b|\b(\d{2,3}\s*[xх*]\s*\d{2,3}(?:\s*[xх*]\s*\d{1,3})?)\b/i);
-  if (size) attrs.push({ label: 'Размер', value: (size[1] || size[2]).toUpperCase() });
+  const size = raw.match(/(?:^|[^\p{L}\p{N}])(XS|S|M|L|XL|XXL|\d{2,3}\s*[xх*]\s*\d{2,3}(?:\s*[xх*]\s*\d{1,3})?)(?=$|[^\p{L}\p{N}])/iu);
+  if (size) {
+    const v = normalizeAttrValue('Розмір', size[1].toUpperCase());
+    attrs.push({ nameUk: 'Розмір', nameRu: 'Размер', valueUk: v, valueRu: v });
+  }
 
-  const color = raw.match(/\b(чорн\w*|черн\w*|біл\w*|бел\w*|син\w*|червон\w*|красн\w*|зелен\w*|жовт\w*|желт\w*|прозор\w*|прозрач\w*|сір\w*|сер\w*)\b/i);
-  if (color) attrs.push({ label: 'Цвет', value: color[1].toLowerCase() });
+  const colorMap = [
+    [/(?:^|[^\p{L}])(чорн|черн)/iu, 'чорний', 'чёрный'],
+    [/(?:^|[^\p{L}])(біл|бел)/iu, 'білий', 'белый'],
+    [/(?:^|[^\p{L}])син/iu, 'синій', 'синий'],
+    [/(?:^|[^\p{L}])(червон|красн)/iu, 'червоний', 'красный'],
+    [/(?:^|[^\p{L}])зелен/iu, 'зелений', 'зелёный'],
+    [/(?:^|[^\p{L}])(жовт|желт)/iu, 'жовтий', 'жёлтый'],
+    [/(?:^|[^\p{L}])(прозор|прозрач)/iu, 'прозорий', 'прозрачный'],
+    [/(?:^|[^\p{L}])(сір|сер)/iu, 'сірий', 'серый']
+  ];
+  for (const [re, uk, ru] of colorMap) {
+    if (re.test(raw)) {
+      attrs.push({ nameUk: 'Колір', nameRu: 'Цвет', valueUk: uk, valueRu: ru });
+      break;
+    }
+  }
 
   return attrs;
 }
@@ -184,9 +318,9 @@ function extractFromLine(raw, presets = []) {
 
   let unit = 'шт';
   if (/\b(пач|пачка|пачек)\b/i.test(text)) unit = 'пач';
-  else if (/\b(уп|упаковка|упаковок)\b/i.test(text)) unit = 'уп';
+  else if (/\b(уп|упаковка|упаковок)\b/i.test(text)) unit = 'уп.';
   else if (/\b(рул|рулон)\b/i.test(text)) unit = 'рул';
-  else if (/\b(кор|ящ|коробка|ящик)\b/i.test(text)) unit = 'кор';
+  else if (/\b(ящ|коробка|ящик|кор)\b/i.test(text)) unit = 'ящ';
   else if (/\b(л|литр|літр)\b/i.test(text)) unit = 'л';
   else if (/\b(кг)\b/i.test(text)) unit = 'кг';
 
@@ -198,7 +332,7 @@ function extractFromLine(raw, presets = []) {
 
   const brandRegex = new RegExp(`\\b(${KNOWN_BRANDS.join('|')})\\b`, 'i');
   const brandMatch = text.match(brandRegex);
-  const brand = brandMatch ? brandMatch[1] : '';
+  const { brand, countryOfOrigin } = sanitizeBrandAndCountry(brandMatch ? brandMatch[1] : '', '');
 
   let cleanName = text
     .replace(/https?:\/\/\S+/g, '')
@@ -216,29 +350,50 @@ function extractFromLine(raw, presets = []) {
     }
   }
 
-  const finalUnit = unit !== 'шт' ? unit : (matchedPreset?.defaultUnit || 'шт');
+  const finalUnit = unit !== 'шт' ? unit : (matchedPreset?.defaultUnit === 'уп' ? 'уп.' : (matchedPreset?.defaultUnit || 'шт'));
   const formattedName = cleanName ? cleanName.charAt(0).toUpperCase() + cleanName.slice(1) : '';
   const fullName1C = [
     formattedName,
     brand && !formattedName.toLowerCase().includes(brand.toLowerCase()) ? brand : '',
     packQty > 1 ? `(${packQty} ${finalUnit})` : ''
   ].filter(Boolean).join(' ');
+  const attrs = extractAttributes(formattedName || text);
 
   return {
     name: formattedName,
     fullName1C,
+    nameUk: formattedName,
+    nameRu: formattedName,
     brand,
+    countryOfOrigin,
     article,
+    manufacturerSku: article,
     barcode,
+    barcodes: barcode ? [barcode] : [],
     unit: finalUnit,
     packQty,
+    packUnit: '',
+    orderMultiple: 1,
+    boxQty: null,
     priceIn,
+    priceSite: null,
     vatRate: matchedPreset?.vatRate || '20%',
     category1C: matchedPreset?.category1C || '',
     nomenclatureType: matchedPreset?.nomenclatureType || 'Товар',
+    assortimentType: 'Прайс',
     uktzed: matchedPreset?.uktzed || '',
     dk021: matchedPreset?.dk021 || '',
-    attributes: extractAttributes(formattedName || text),
+    weightKg: null,
+    dimLength: null,
+    dimWidth: null,
+    dimDepth: null,
+    dimUnit: 'мм',
+    descriptionUk: '',
+    descriptionRu: '',
+    applicationHtml: '',
+    characteristicsHtml: buildCharacteristicsHtml(attrs),
+    attributes: attrs,
+    siteFlags: { ...DEFAULT_SITE_FLAGS },
     matchedPreset
   };
 }
@@ -255,12 +410,15 @@ async function scrapeProductUrl(url, presets = []) {
   const result = {
     name: fallbackName,
     brand: '',
+    countryOfOrigin: '',
     article: '',
+    manufacturerSku: '',
     barcode: '',
-    priceIn: null,
+    priceSite: null,
     imageUrl: '',
     description: '',
     weightKg: null,
+    rawSpecs: [],
     scrapeStatus: 'ok'
   };
 
@@ -281,6 +439,27 @@ async function scrapeProductUrl(url, presets = []) {
 
     const html = resp.buffer.toString('utf8');
     const $ = cheerio.load(html);
+    const seenSpecKeys = new Set();
+    const pushSpec = (k, v) => {
+      const key = String(k || '').replace(/\s+/g, ' ').replace(/:$/, '').trim();
+      const val = String(v || '').replace(/\s+/g, ' ').trim();
+      if (!key || !val || key.length > 70 || val.length > 180) return;
+      if (seenSpecKeys.has(key.toLowerCase()) || result.rawSpecs.length >= 25) return;
+      seenSpecKeys.add(key.toLowerCase());
+      result.rawSpecs.push({ key, value: val });
+      if (!result.countryOfOrigin && /(країна|страна|country)/i.test(key)) {
+        result.countryOfOrigin = val;
+      }
+      if (!result.weightKg && /^(вага|вес|weight)/i.test(key)) {
+        const wm = val.match(/(\d+(?:[.,]\d+)?)\s*(кг|г|g|kg)?/i);
+        if (wm) {
+          const num = parseFloat(wm[1].replace(',', '.'));
+          if (Number.isFinite(num) && num > 0) {
+            result.weightKg = /^(г|g)$/i.test(wm[2] || '') ? +(num / 1000).toFixed(4) : num;
+          }
+        }
+      }
+    };
 
     // 1. Try JSON-LD schema.org Product
     $('script[type="application/ld+json"]').each((_, el) => {
@@ -296,20 +475,26 @@ async function scrapeProductUrl(url, presets = []) {
               result.brand = typeof node.brand === 'string' ? node.brand : (node.brand.name || '');
             }
             if (node.sku) result.article = String(node.sku).trim();
-            else if (node.mpn) result.article = String(node.mpn).trim();
+            if (node.mpn) result.manufacturerSku = String(node.mpn).trim();
+            else if (node.sku && !result.manufacturerSku) result.manufacturerSku = String(node.sku).trim();
             if (node.gtin13 || node.gtin || node.gtin12 || node.gtin8) {
               result.barcode = String(node.gtin13 || node.gtin || node.gtin12 || node.gtin8).trim();
             }
             if (node.image) {
               result.imageUrl = Array.isArray(node.image) ? node.image[0] : (typeof node.image === 'string' ? node.image : node.image.url || '');
             }
-            if (node.description) result.description = String(node.description).replace(/<[^>]+>/g, ' ').trim().slice(0, 400);
+            if (node.description) result.description = String(node.description).replace(/<[^>]+>/g, ' ').trim().slice(0, 1000);
             if (node.offers) {
               const offer = Array.isArray(node.offers) ? node.offers[0] : node.offers;
-              if (offer?.price) result.priceIn = parseFloat(String(offer.price).replace(',', '.')) || null;
+              if (offer?.price) result.priceSite = parseFloat(String(offer.price).replace(',', '.')) || null;
             }
             if (node.weight?.value) {
               result.weightKg = parseFloat(String(node.weight.value).replace(',', '.')) || null;
+            }
+            if (Array.isArray(node.additionalProperty)) {
+              for (const prop of node.additionalProperty) {
+                if (prop?.name && prop?.value) pushSpec(prop.name, prop.value);
+              }
             }
           }
         }
@@ -325,14 +510,32 @@ async function scrapeProductUrl(url, presets = []) {
       result.imageUrl = $('meta[property="og:image"]').attr('content') || '';
     }
     if (!result.description) {
-      result.description = ($('meta[property="og:description"]').attr('content') || $('meta[name="description"]').attr('content') || '').trim().slice(0, 400);
+      result.description = ($('meta[property="og:description"]').attr('content') || $('meta[name="description"]').attr('content') || '').trim().slice(0, 1000);
     }
-    if (!result.priceIn) {
+    if (!result.priceSite) {
       const metaPrice = $('meta[property="product:price:amount"]').attr('content') || $('meta[itemprop="price"]').attr('content');
-      if (metaPrice) result.priceIn = parseFloat(String(metaPrice).replace(',', '.')) || null;
+      if (metaPrice) result.priceSite = parseFloat(String(metaPrice).replace(',', '.')) || null;
     }
 
-    // 3. Scan body text for barcode/article if missing
+    // 3. Extract structured specification tables (Prom.ua / Rozetka / standard tables & dl)
+    $('[data-qaid="attribute_item"], .characteristics-full__item').each((_, el) => {
+      const cells = $(el).children();
+      if (cells.length >= 2) {
+        pushSpec($(cells[0]).text(), $(cells[1]).text());
+      }
+    });
+    $('table tr').each((_, tr) => {
+      const cells = $(tr).find('th, td');
+      if (cells.length === 2) {
+        pushSpec($(cells[0]).text(), $(cells[1]).text());
+      }
+    });
+    $('dl dt').each((_, dt) => {
+      const dd = $(dt).next('dd');
+      if (dd.length) pushSpec($(dt).text(), dd.text());
+    });
+
+    // 4. Scan body text for barcode/article if missing
     const bodyText = $('body').text().replace(/\s+/g, ' ');
     if (!result.barcode) {
       const eanMatch = bodyText.match(/(?:штрих[-\s]?код|ean|barcode)[:\s]*(\d{8}|\d{12,14})/i);
@@ -347,16 +550,40 @@ async function scrapeProductUrl(url, presets = []) {
   }
 
   const lineExtracted = extractFromLine(result.name, presets);
+  const { brand, countryOfOrigin } = sanitizeBrandAndCountry(
+    result.brand || lineExtracted.brand,
+    result.countryOfOrigin
+  );
+  const specAttrs = result.rawSpecs
+    .filter(s => !/(виробник|производитель|країна|страна|гарант|код|артикул)/i.test(s.key))
+    .slice(0, 10)
+    .map(s => ({ nameUk: s.key, nameRu: s.key, valueUk: s.value, valueRu: s.value }));
+  const mergedAttrs = normalizeAttributesList([...(lineExtracted.attributes || []), ...specAttrs]);
+  const finalName = result.name || lineExtracted.name;
+  const finalSku = result.article || lineExtracted.article;
+  const finalBc = result.barcode || lineExtracted.barcode;
+
   return {
     ...lineExtracted,
-    name: result.name || lineExtracted.name,
-    fullName1C: result.name || lineExtracted.fullName1C,
-    brand: result.brand || lineExtracted.brand,
-    article: result.article || lineExtracted.article,
-    barcode: result.barcode || lineExtracted.barcode,
-    priceIn: result.priceIn ?? lineExtracted.priceIn,
+    name: finalName,
+    fullName1C: finalName || lineExtracted.fullName1C,
+    nameUk: finalName,
+    nameRu: finalName,
+    brand,
+    countryOfOrigin,
+    article: finalSku,
+    manufacturerSku: result.manufacturerSku || finalSku,
+    barcode: finalBc,
+    barcodes: finalBc ? [finalBc] : [],
+    priceIn: null,
+    priceSite: result.priceSite ?? null,
     imageUrl: result.imageUrl,
     description: result.description,
+    descriptionUk: result.description || '',
+    descriptionRu: result.description || '',
+    characteristicsHtml: buildCharacteristicsHtml(mergedAttrs),
+    attributes: mergedAttrs,
+    rawSpecs: result.rawSpecs,
     weightKg: result.weightKg,
     scrapeStatus: result.scrapeStatus
   };
@@ -401,11 +628,35 @@ async function enrichWithLLM(rawInput, parsed, presets = []) {
 
   const categories = presets.map(p => p.category1C).join('; ');
   const safeInput = String(rawInput || '').slice(0, 1500);
-  const prompt = `Ты ассистент по номенклатуре 1С (Украина). Извлеки и аккуратно заполни поля товара из ввода: "${safeInput}".
-Уже распознано: ${JSON.stringify({ name: parsed.name, brand: parsed.brand, article: parsed.article, barcode: parsed.barcode, unit: parsed.unit, packQty: parsed.packQty, priceIn: parsed.priceIn })}.
+  const rawSpecsStr = Array.isArray(parsed.rawSpecs) && parsed.rawSpecs.length
+    ? `\nХарактеристики со страницы: ${JSON.stringify(parsed.rawSpecs.slice(0, 20))}`
+    : '';
+  const descHint = parsed.description ? `\nОписание со страницы: "${String(parsed.description).slice(0, 600)}"` : '';
+
+  const prompt = `Ты ассистент по номенклатуре 1С и интернет-магазина OM24 (Украина).
+Извлеки и заполни все поля товара из ввода: "${safeInput}".
+Уже распознано: ${JSON.stringify({
+    name: parsed.name,
+    brand: parsed.brand,
+    countryOfOrigin: parsed.countryOfOrigin,
+    article: parsed.article,
+    barcode: parsed.barcode,
+    unit: parsed.unit,
+    packQty: parsed.packQty,
+    priceIn: parsed.priceIn,
+    priceSite: parsed.priceSite
+  })}.${rawSpecsStr}${descHint}
 Доступные группы 1С: [${categories}].
-Подбери наиболее подходящую группу из списка, реальный код УКТ ЗЕД (10 цифр с пробелами, например "4802 56 20 00") и код ДК 021:2015, а также стандартизированное название для 1С ("fullName1C") без рекламного мусора.
-Верни строго JSON без markdown: {"name":"","fullName1C":"","brand":"","article":"","barcode":"","unit":"шт|пач|уп|рул|кор|л|кг","packQty":1,"packUnit":"","category1C":"","uktzed":"","dk021":"","weightKg":null}.`;
+Правила:
+1. "brand" — только реальная торговая марка (НЕ страна! Страну пиши строго в "countryOfOrigin").
+2. Сделай аккуратные "nameUk" (укр), "nameRu" (рус), стандартизированное "fullName1C" (без рекламного мусора), и короткие качественные описания для сайта "descriptionUk" (укр, 1-2 предложения) и "descriptionRu" (рус, 1-2 предложения).
+3. Подбери группу из списка ("category1C"), реальный 10-значный код УКТ ЗЕД (например "4802 56 20 00") и код ДК 021:2015.
+4. Заполни "unit" из списка: ["шт","уп.","пач","рул","кг","л","набір","пар","міш","пак","паков","пог.м","ящ","100 шт"].
+5. "attributes": массив ключевых характеристик для фильтров (Цвет/Колір, Материал/Матеріал, Формат, Плотность/Щільність, Вес/Вага, Объём/Об'єм, Размер/Розмір, Тип товара/Тип товару, Кількість аркушів и т.п.) с нормализованными единицами ("г/м²", "мл"/"л", "×" в размерах).
+6. "applicationBullets": 2-3 коротких пункта применения на украинском.
+
+Верни строго JSON без markdown:
+{"name":"","fullName1C":"","nameUk":"","nameRu":"","brand":"","countryOfOrigin":"","article":"","manufacturerSku":"","barcode":"","unit":"шт","packQty":1,"packUnit":"","boxQty":null,"orderMultiple":1,"category1C":"","nomenclatureType":"Товар","assortimentType":"Прайс","uktzed":"","dk021":"","weightKg":null,"dimLength":null,"dimWidth":null,"dimDepth":null,"dimUnit":"мм","descriptionUk":"","descriptionRu":"","applicationBullets":[],"attributes":[{"nameUk":"","nameRu":"","valueUk":"","valueRu":""}]}.`;
 
   try {
     let jsonText = '';
@@ -425,20 +676,52 @@ async function enrichWithLLM(rawInput, parsed, presets = []) {
     const clean = jsonText.replace(/```json|```/g, '').trim();
     if (clean.startsWith('{')) {
       const ai = JSON.parse(clean);
+      const { brand, countryOfOrigin } = sanitizeBrandAndCountry(
+        ai.brand || parsed.brand,
+        ai.countryOfOrigin || parsed.countryOfOrigin
+      );
+      const attrs = normalizeAttributesList(
+        Array.isArray(ai.attributes) && ai.attributes.length > 0 ? ai.attributes : parsed.attributes
+      );
+      const finalName = ai.name || parsed.name;
+      const finalSku = ai.article || parsed.article;
+      const finalBc = ai.barcode || parsed.barcode;
+      const boxQtyNum = ai.boxQty !== null && ai.boxQty !== undefined && ai.boxQty !== '' ? parseInt(ai.boxQty, 10) : parsed.boxQty;
+      const orderMultNum = ai.orderMultiple ? parseInt(ai.orderMultiple, 10) : (parsed.orderMultiple || 1);
+      const appHtml = buildApplicationHtml(ai.applicationBullets) || parsed.applicationHtml || '';
+
       return {
         ...parsed,
-        name: ai.name || parsed.name,
-        fullName1C: ai.fullName1C || parsed.fullName1C,
-        brand: ai.brand || parsed.brand,
-        article: ai.article || parsed.article,
-        barcode: ai.barcode || parsed.barcode,
+        name: finalName,
+        fullName1C: ai.fullName1C || parsed.fullName1C || finalName,
+        nameUk: ai.nameUk || parsed.nameUk || finalName,
+        nameRu: ai.nameRu || parsed.nameRu || finalName,
+        brand,
+        countryOfOrigin,
+        article: finalSku,
+        manufacturerSku: ai.manufacturerSku || parsed.manufacturerSku || finalSku,
+        barcode: finalBc,
+        barcodes: finalBc ? Array.from(new Set([...(parsed.barcodes || []), finalBc])) : (parsed.barcodes || []),
         unit: ai.unit || parsed.unit,
         packQty: ai.packQty || parsed.packQty,
         packUnit: ai.packUnit || parsed.packUnit || '',
+        boxQty: Number.isInteger(boxQtyNum) && boxQtyNum > 0 ? boxQtyNum : null,
+        orderMultiple: Number.isInteger(orderMultNum) && orderMultNum > 0 ? orderMultNum : 1,
         category1C: ai.category1C || parsed.category1C,
+        nomenclatureType: ai.nomenclatureType || parsed.nomenclatureType || 'Товар',
+        assortimentType: ai.assortimentType || parsed.assortimentType || 'Прайс',
         uktzed: ai.uktzed || parsed.uktzed,
         dk021: ai.dk021 || parsed.dk021,
         weightKg: ai.weightKg ?? parsed.weightKg,
+        dimLength: ai.dimLength ?? parsed.dimLength ?? null,
+        dimWidth: ai.dimWidth ?? parsed.dimWidth ?? null,
+        dimDepth: ai.dimDepth ?? parsed.dimDepth ?? null,
+        dimUnit: ai.dimUnit || parsed.dimUnit || 'мм',
+        descriptionUk: ai.descriptionUk || parsed.descriptionUk || '',
+        descriptionRu: ai.descriptionRu || parsed.descriptionRu || '',
+        applicationHtml: appHtml,
+        characteristicsHtml: buildCharacteristicsHtml(attrs),
+        attributes: attrs,
         aiEnriched: true
       };
     }
@@ -770,26 +1053,55 @@ async function parseImageBuffer(buffer, presets = [], mimeType = 'image/jpeg') {
   return { rawText: text, items };
 }
 
-function buildExcelExportBuffer(products) {
-  const rows = products.map(p => ({
-    'Код 1С': p.code1C || '',
-    'Название': p.name || '',
-    'Полное наименование 1С': p.fullName1C || p.name || '',
-    'Бренд': p.brand || '',
-    'Артикул': p.article || '',
-    'Штрихкод': p.barcode || '',
-    'Ед. изм.': p.unit || 'шт',
-    'Доп. упаковка': p.packUnit || '',
-    'Кол-во в уп.': p.packQty ?? 1,
-    'Входящая цена': p.priceIn ?? '',
-    'НДС': p.vatRate || '20%',
-    'Папка / Группа 1С': p.category1C || '',
-    'Вид номенклатуры': p.nomenclatureType || 'Товар',
-    'УКТ ЗЕД': p.uktzed || '',
-    'ДК 021:2015': p.dk021 || '',
-    'Вес, кг': p.weightKg ?? '',
-    'Статус': p.status || 'draft'
-  }));
+function resolvePublicImageUrl(imgUrl, publicBaseUrl = '') {
+  const s = String(imgUrl || '').trim();
+  if (!s) return '';
+  if (s.startsWith('http://') || s.startsWith('https://')) return s;
+  if (publicBaseUrl && s.startsWith('/')) return `${publicBaseUrl.replace(/\/+$/, '')}${s}`;
+  return s;
+}
+
+function buildExcelExportBuffer(products, publicBaseUrl = '') {
+  const rows = products.map(p => {
+    const dims = formatDimensions(p.dimLength, p.dimWidth, p.dimDepth, p.dimUnit || 'мм');
+    let attrs = [];
+    try { attrs = p.attributesJson ? JSON.parse(p.attributesJson) : (p.attributes || []); } catch (_) {}
+    let barcodes = [];
+    try { barcodes = p.barcodesJson ? JSON.parse(p.barcodesJson) : (p.barcodes || []); } catch (_) {}
+    return {
+      'Код 1С': p.code1C || '',
+      'Название': p.name || '',
+      'Полное наименование 1С': p.fullName1C || p.name || '',
+      'Название (UK)': p.nameUk || p.name || '',
+      'Название (RU)': p.nameRu || p.name || '',
+      'Бренд': p.brand || '',
+      'Страна': p.countryOfOrigin || '',
+      'Артикул': p.article || '',
+      'Артикул произв.': p.manufacturerSku || p.article || '',
+      'Штрихкод': p.barcode || '',
+      'Все штрихкоды': barcodes.join(', '),
+      'Ед. изм.': p.unit || 'шт',
+      'Доп. упаковка': p.packUnit || '',
+      'Кол-во в уп.': p.packQty ?? 1,
+      'Кратность заказа': p.orderMultiple ?? 1,
+      'В ящике, шт': p.boxQty ?? '',
+      'Входящая цена': p.priceIn ?? '',
+      'Цена сайта (ориентир)': p.priceSite ?? '',
+      'НДС': p.vatRate || '20%',
+      'Папка / Группа 1С': p.category1C || '',
+      'Вид номенклатуры': p.nomenclatureType || 'Товар',
+      'Тип ассортимента': p.assortimentType || 'Прайс',
+      'УКТ ЗЕД': p.uktzed || '',
+      'ДК 021:2015': p.dk021 || '',
+      'Вес, кг': p.weightKg ?? '',
+      'Габариты': dims?.formatted || '',
+      'Описание (UK)': p.descriptionUk || '',
+      'Описание (RU)': p.descriptionRu || '',
+      'Характеристики': attrs.map(a => `${a.nameUk}: ${a.valueUk}`).join('; '),
+      'Фото 500x500': resolvePublicImageUrl(p.imageUrl, publicBaseUrl),
+      'Статус': p.status || 'draft'
+    };
+  });
   const wb = XLSX.utils.book_new();
   const ws = XLSX.utils.json_to_sheet(rows);
   XLSX.utils.book_append_sheet(wb, ws, 'Номенклатура');
@@ -804,27 +1116,65 @@ function escapeXml(str) {
     .replace(/"/g, '&quot;');
 }
 
-function buildXml1C(products) {
-  const itemsXml = products.map(p => `  <Product>
+function buildXml1C(products, publicBaseUrl = '') {
+  const itemsXml = products.map(p => {
+    const dims = formatDimensions(p.dimLength, p.dimWidth, p.dimDepth, p.dimUnit || 'мм');
+    let attrs = [];
+    try { attrs = p.attributesJson ? JSON.parse(p.attributesJson) : (p.attributes || []); } catch (_) {}
+    let flags = { ...DEFAULT_SITE_FLAGS };
+    try { if (p.siteFlagsJson) flags = { ...DEFAULT_SITE_FLAGS, ...JSON.parse(p.siteFlagsJson) }; } catch (_) {}
+    let barcodes = [];
+    try { barcodes = p.barcodesJson ? JSON.parse(p.barcodesJson) : (p.barcodes || []); } catch (_) {}
+    const attrsXml = attrs.map(a => `      <Attribute>
+        <NameUk>${escapeXml(a.nameUk)}</NameUk>
+        <NameRu>${escapeXml(a.nameRu || a.nameUk)}</NameRu>
+        <ValueUk>${escapeXml(a.valueUk)}</ValueUk>
+        <ValueRu>${escapeXml(a.valueRu || a.valueUk)}</ValueRu>
+      </Attribute>`).join('\n');
+    const bcXml = barcodes.map(b => `      <BarcodeItem>${escapeXml(b)}</BarcodeItem>`).join('\n');
+
+    return `  <Product>
     <DraftId>${p.id}</DraftId>
     <Code1C>${escapeXml(p.code1C || '')}</Code1C>
     <Name>${escapeXml(p.name)}</Name>
     <FullName1C>${escapeXml(p.fullName1C || p.name)}</FullName1C>
+    <NameUk>${escapeXml(p.nameUk || p.name)}</NameUk>
+    <NameRu>${escapeXml(p.nameRu || p.name)}</NameRu>
     <Brand>${escapeXml(p.brand || '')}</Brand>
+    <CountryOfOrigin>${escapeXml(p.countryOfOrigin || '')}</CountryOfOrigin>
     <Article>${escapeXml(p.article || '')}</Article>
+    <ManufacturerSku>${escapeXml(p.manufacturerSku || p.article || '')}</ManufacturerSku>
     <Barcode>${escapeXml(p.barcode || '')}</Barcode>
+    <Barcodes>
+${bcXml}
+    </Barcodes>
     <Unit>${escapeXml(p.unit || 'шт')}</Unit>
     <PackUnit>${escapeXml(p.packUnit || '')}</PackUnit>
     <PackQty>${p.packQty ?? 1}</PackQty>
+    <OrderMultiple>${p.orderMultiple ?? 1}</OrderMultiple>
+    <BoxQty>${p.boxQty ?? ''}</BoxQty>
     <PriceIn>${p.priceIn ?? ''}</PriceIn>
+    <PriceSite>${p.priceSite ?? ''}</PriceSite>
     <VatRate>${escapeXml(p.vatRate || '20%')}</VatRate>
     <Category1C>${escapeXml(p.category1C || '')}</Category1C>
     <NomenclatureType>${escapeXml(p.nomenclatureType || 'Товар')}</NomenclatureType>
+    <AssortimentType>${escapeXml(p.assortimentType || 'Прайс')}</AssortimentType>
     <UKTZED>${escapeXml(p.uktzed || '')}</UKTZED>
     <DK021>${escapeXml(p.dk021 || '')}</DK021>
     <WeightKg>${p.weightKg ?? ''}</WeightKg>
+    <Dimensions length="${dims?.length ?? ''}" width="${dims?.width ?? ''}" depth="${dims?.depth ?? ''}" unit="${escapeXml(dims?.unit || 'мм')}">${escapeXml(dims?.formatted || '')}</Dimensions>
+    <ImageUrl>${escapeXml(resolvePublicImageUrl(p.imageUrl, publicBaseUrl))}</ImageUrl>
+    <DescriptionUk>${escapeXml(p.descriptionUk || '')}</DescriptionUk>
+    <DescriptionRu>${escapeXml(p.descriptionRu || '')}</DescriptionRu>
+    <ApplicationHtml>${escapeXml(p.applicationHtml || '')}</ApplicationHtml>
+    <CharacteristicsHtml>${escapeXml(p.characteristicsHtml || buildCharacteristicsHtml(attrs))}</CharacteristicsHtml>
+    <Attributes>
+${attrsXml}
+    </Attributes>
+    <SiteFlags inStock="${flags.inStock}" onOrder="${flags.onOrder}" bestseller="${flags.bestseller}" wholesaleCheaper="${flags.wholesaleCheaper}" nicePrice="${flags.nicePrice}" prof="${flags.prof}" />
     <Status>${escapeXml(p.status)}</Status>
-  </Product>`).join('\n');
+  </Product>`;
+  }).join('\n');
 
   return `<?xml version="1.0" encoding="UTF-8"?>\n<NomenclatureImport generatedAt="${new Date().toISOString()}">\n${itemsXml}\n</NomenclatureImport>\n`;
 }
@@ -925,5 +1275,12 @@ module.exports = {
   searchProductImages,
   isPrivateOrReservedIp,
   assertSafeExternalUrl,
-  safeFetchExternal
+  safeFetchExternal,
+  DEFAULT_SITE_FLAGS,
+  sanitizeBrandAndCountry,
+  normalizeAttributesList,
+  buildCharacteristicsHtml,
+  buildApplicationHtml,
+  formatDimensions,
+  resolvePublicImageUrl
 };
