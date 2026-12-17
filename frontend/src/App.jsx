@@ -59,11 +59,15 @@ const TRANSLATIONS = {
     queueTitle: 'Очередь и созданные карточки',
     searchPh: 'Поиск...',
     allStatuses: 'Все статусы',
+    activeStatuses: 'Активные (в работе)',
     statusDrafts: 'Черновики',
     statusReady: 'Готово к 1С',
+    statusArchived: 'В архиве (забрано 1С)',
     statusSynced: 'В 1С',
     statusReview: 'На проверке',
     statusDraft: 'Черновик',
+    queueBadgeWait: 'В очереди 1С:',
+    queueBadgeArch: 'Архив 1С:',
     exportCsv: 'Экспорт CSV',
     colTitle: 'Название',
     colSkuBrand: 'Артикул / Бренд',
@@ -181,11 +185,15 @@ const TRANSLATIONS = {
     queueTitle: 'Черга та створені картки',
     searchPh: 'Пошук...',
     allStatuses: 'Усі статуси',
+    activeStatuses: 'Активні (в роботі)',
     statusDrafts: 'Чернетки',
     statusReady: 'Готово до 1С',
+    statusArchived: 'В архіві (забрано 1С)',
     statusSynced: 'В 1С',
     statusReview: 'На перевірці',
     statusDraft: 'Чернетка',
+    queueBadgeWait: 'У черзі 1С:',
+    queueBadgeArch: 'Архів 1С:',
     exportCsv: 'Експорт CSV',
     colTitle: 'Назва',
     colSkuBrand: 'Артикул / Бренд',
@@ -379,7 +387,7 @@ export default function App() {
   const [siteLangTab, setSiteLangTab] = useState('ua');
   const [products, setProducts] = useState([]);
   const [presets, setPresets] = useState([]);
-  const [statusFilter, setStatusFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState('active');
   const [searchQuery, setSearchQuery] = useState('');
   const [saving, setSaving] = useState(false);
   const [user, setUser] = useState(null);
@@ -1039,7 +1047,11 @@ export default function App() {
   };
 
   const filteredProducts = products.filter(p => {
-    if (statusFilter !== 'all' && p.status !== statusFilter) return false;
+    if (statusFilter === 'active') {
+      if (p.status === 'archived' || p.status === 'synced_1c') return false;
+    } else if (statusFilter !== 'all' && p.status !== statusFilter) {
+      return false;
+    }
     if (searchQuery) {
       const q = searchQuery.toLowerCase();
       return (
@@ -1059,8 +1071,20 @@ export default function App() {
     return <span className="badge badge-low">{t.confLow}</span>;
   };
 
-  const statusLabel = (s) => {
+  const statusLabel = (s, pulledAt) => {
     if (s === 'ready_for_1c') return <span className="badge badge-high">{t.statusReady}</span>;
+    if (s === 'archived') {
+      return (
+        <div>
+          <span className="badge badge-neutral">{t.statusArchived}</span>
+          {pulledAt && (
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+              {new Date(pulledAt).toLocaleString(language === 'ua' ? 'uk-UA' : 'ru-RU')}
+            </div>
+          )}
+        </div>
+      );
+    }
     if (s === 'synced_1c') return <span className="badge badge-high">{t.statusSynced}</span>;
     if (s === 'review') return <span className="badge badge-review">{t.statusReview}</span>;
     return <span className="badge badge-neutral">{t.statusDraft}</span>;
@@ -1841,7 +1865,25 @@ export default function App() {
       {/* Queue / Drafts Table */}
       <section className="card">
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 14 }}>
-          <h3 style={{ margin: 0, fontSize: 15 }}>{t.queueTitle} ({filteredProducts.length})</h3>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <h3 style={{ margin: 0, fontSize: 15 }}>{t.queueTitle} ({filteredProducts.length})</h3>
+            <button
+              type="button"
+              className={`badge ${statusFilter === 'ready_for_1c' ? 'badge-high' : 'badge-neutral'}`}
+              style={{ border: '1px solid var(--border)', cursor: 'pointer' }}
+              onClick={() => setStatusFilter(s => s === 'ready_for_1c' ? 'active' : 'ready_for_1c')}
+            >
+              {t.queueBadgeWait} <strong>{products.filter(p => p.status === 'ready_for_1c').length}</strong>
+            </button>
+            <button
+              type="button"
+              className={`badge ${statusFilter === 'archived' ? 'badge-high' : 'badge-neutral'}`}
+              style={{ border: '1px solid var(--border)', cursor: 'pointer' }}
+              onClick={() => setStatusFilter(s => s === 'archived' ? 'active' : 'archived')}
+            >
+              {t.queueBadgeArch} <strong>{products.filter(p => p.status === 'archived' || p.status === 'synced_1c').length}</strong>
+            </button>
+          </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <div style={{ position: 'relative' }}>
               <input
@@ -1853,11 +1895,13 @@ export default function App() {
               />
               <Search size={15} style={{ position: 'absolute', left: 10, top: 11, color: 'var(--text-muted)' }} />
             </div>
-            <select className="select" style={{ width: 160 }} value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
-              <option value="all">{t.allStatuses}</option>
+            <select className="select" style={{ width: 190 }} value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
+              <option value="active">{t.activeStatuses}</option>
               <option value="draft">{t.statusDrafts}</option>
               <option value="ready_for_1c">{t.statusReady}</option>
+              <option value="archived">{t.statusArchived}</option>
               <option value="synced_1c">{t.statusSynced}</option>
+              <option value="all">{t.allStatuses}</option>
             </select>
             <button className="btn btn-sm" type="button" onClick={() => handleExport('xlsx')}>
               <FileSpreadsheet size={15} />
@@ -1907,7 +1951,7 @@ export default function App() {
                   <td>{p.unit}{p.packQty > 1 ? ` (${p.packQty})` : ''}</td>
                   <td style={{ fontSize: 12.5 }}>{p.category1C || '—'}</td>
                   <td><code>{p.uktzed || '—'}</code></td>
-                  <td>{statusLabel(p.status)}</td>
+                  <td>{statusLabel(p.status, p.pulledAt)}</td>
                   <td style={{ textAlign: 'right' }}>
                     <div style={{ display: 'inline-flex', gap: 6 }}>
                       <button className="btn btn-sm" onClick={() => startEditingProduct(p)}>

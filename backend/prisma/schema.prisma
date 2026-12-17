@@ -47,8 +47,10 @@ model ProductDraft {
   characteristicsHtml String?
   attributesJson      String?
   siteFlagsJson       String?
-  status              String   @default("draft") // draft | review | ready_for_1c | synced_1c
+  status              String   @default("draft") // draft | review | ready_for_1c | archived | synced_1c
   code1C              String?
+  pulledAt            DateTime?
+  pullBatchId         String?
   duplicateCode1C     String?
   duplicateName1C     String?
   confidenceJson      String?

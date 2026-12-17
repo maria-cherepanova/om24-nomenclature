@@ -143,7 +143,11 @@ function issueSessionToken(userPayload) {
     name: String(userPayload.name || ''),
     role: String(userPayload.role || ''),
     department: userPayload.department ? String(userPayload.department) : null,
-    allowedTabs: typeof userPayload.allowedTabs === 'string' ? userPayload.allowedTabs : parseAllowedTabs(userPayload.allowedTabs).join(','),
+    ...(userPayload.allowedTabs !== undefined ? {
+      allowedTabs: typeof userPayload.allowedTabs === 'string'
+        ? userPayload.allowedTabs
+        : parseAllowedTabs(userPayload.allowedTabs).join(',')
+    } : {}),
     isChiefAdmin: Boolean(userPayload.isChiefAdmin),
     type: 'nom_session',
     iat: Date.now(),
@@ -884,7 +888,14 @@ app.post('/api/products/parse-batch', requireUserAuth, heavyLimiter, upload.sing
 });
 
 const ALLOWED_USER_STATUSES = new Set(['draft', 'review', 'ready_for_1c']);
-const ALLOWED_FILTER_STATUSES = new Set(['draft', 'review', 'ready_for_1c', 'synced_1c']);
+const ALLOWED_FILTER_STATUSES = new Set(['draft', 'review', 'ready_for_1c', 'archived', 'synced_1c']);
+
+function buildStatusWhere(status) {
+  if (!status || status === 'all') return {};
+  if (status === 'active') return { status: { in: ['draft', 'review', 'ready_for_1c'] } };
+  if (ALLOWED_FILTER_STATUSES.has(status)) return { status };
+  return {};
+}
 
 function parsePositiveInt(raw) {
   const n = Number(raw);
@@ -998,7 +1009,9 @@ function serializeProductFor1C(p, publicBaseUrl = '') {
     siteFlags,
     createdByEmail: p.createdByEmail || null,
     createdByName: p.createdByName || null,
-    createdAt: p.createdAt instanceof Date ? p.createdAt.toISOString() : p.createdAt
+    createdAt: p.createdAt instanceof Date ? p.createdAt.toISOString() : p.createdAt,
+    pulledAt: p.pulledAt instanceof Date ? p.pulledAt.toISOString() : (p.pulledAt || null),
+    pullBatchId: p.pullBatchId || null
   };
 }
 
@@ -1115,7 +1128,7 @@ app.post('/api/products/batch', requireUserAuth, async (req, res) => {
 app.get('/api/products/export/xlsx', requireUserAuth, async (req, res) => {
   try {
     const status = String(req.query.status || 'all');
-    const where = status !== 'all' && ALLOWED_FILTER_STATUSES.has(status) ? { status } : {};
+    const where = buildStatusWhere(status);
     const items = await prisma.productDraft.findMany({ where, orderBy: { createdAt: 'desc' } });
     const buf = buildExcelExportBuffer(items, getPublicBaseUrl(req));
     const fname = `nomenclature_${new Date().toISOString().slice(0, 10)}.xlsx`;
@@ -1130,7 +1143,7 @@ app.get('/api/products/export/xlsx', requireUserAuth, async (req, res) => {
 app.get('/api/products/export/xml', requireUserAuth, async (req, res) => {
   try {
     const status = String(req.query.status || 'all');
-    const where = status !== 'all' && ALLOWED_FILTER_STATUSES.has(status) ? { status } : {};
+    const where = buildStatusWhere(status);
     const items = await prisma.productDraft.findMany({ where, orderBy: { createdAt: 'desc' } });
     const xml = buildXml1C(items, getPublicBaseUrl(req));
     const fname = `nomenclature_1c_${new Date().toISOString().slice(0, 10)}.xml`;
@@ -1147,8 +1160,7 @@ app.get('/api/products', requireUserAuth, async (req, res) => {
   try {
     const status = String(req.query.status || 'all');
     const search = req.query.search ? String(req.query.search).trim().slice(0, 120) : '';
-    const where = {};
-    if (status !== 'all' && ALLOWED_FILTER_STATUSES.has(status)) where.status = status;
+    const where = buildStatusWhere(status);
     if (search) {
       where.OR = [
         { name: { contains: search, mode: 'insensitive' } },
@@ -1546,6 +1558,7 @@ app.post('/api/1c/sync-catalog', require1CAuth, async (req, res) => {
   }
 });
 
+// Read-only queue preview (does NOT archive; use /api/1c/exchange/pull-products for timer polling)
 app.get('/api/1c/pending', require1CAuth, async (req, res) => {
   try {
     const items = await prisma.productDraft.findMany({
@@ -1556,6 +1569,106 @@ app.get('/api/1c/pending', require1CAuth, async (req, res) => {
     res.json(items.map(p => serializeProductFor1C(p, baseUrl)));
   } catch (err) {
     return sendServerError(res, '1c/pending', err);
+  }
+});
+
+// Main 1C timer endpoint (like Price Assistant /api/1c/exchange/pull-prices):
+// Atomically fetches all queued products (status = ready_for_1c) and immediately archives them (status = archived)
+// so repeated timer polls never produce duplicates in 1C.
+async function handle1CPullProducts(req, res) {
+  try {
+    const now = new Date();
+    const batchId = `pull_${crypto.randomUUID()}`;
+    const format = String(req.query.format || req.body?.format || 'json').toLowerCase();
+    const baseUrl = getPublicBaseUrl(req);
+
+    const pulled = await prisma.$transaction(async (tx) => {
+      const ready = await tx.productDraft.findMany({
+        where: { status: 'ready_for_1c' },
+        orderBy: { createdAt: 'asc' }
+      });
+      if (!ready.length) return [];
+
+      await tx.productDraft.updateMany({
+        where: {
+          id: { in: ready.map(r => r.id) },
+          status: 'ready_for_1c'
+        },
+        data: {
+          status: 'archived',
+          pulledAt: now,
+          pullBatchId: batchId
+        }
+      });
+
+      return ready.map(r => ({
+        ...r,
+        status: 'archived',
+        pulledAt: now,
+        pullBatchId: batchId
+      }));
+    });
+
+    if (format === 'xml') {
+      const xml = buildXml1C(pulled, baseUrl);
+      res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+      if (pulled.length > 0) {
+        res.setHeader('X-1C-Batch-Id', batchId);
+      }
+      res.setHeader('X-1C-Count', String(pulled.length));
+      return res.send(xml);
+    }
+
+    if (!pulled.length) {
+      return res.json({
+        ok: true,
+        batchId: null,
+        pulledAt: now.toISOString(),
+        count: 0,
+        items: []
+      });
+    }
+
+    console.log(`[1C PULL] 1C pulled ${pulled.length} products (batch=${batchId}) -> archived`);
+    return res.json({
+      ok: true,
+      batchId,
+      pulledAt: now.toISOString(),
+      count: pulled.length,
+      items: pulled.map(p => serializeProductFor1C(p, baseUrl))
+    });
+  } catch (err) {
+    return sendServerError(res, '1c/exchange/pull-products', err);
+  }
+}
+
+app.get('/api/1c/exchange/pull-products', require1CAuth, handle1CPullProducts);
+app.post('/api/1c/exchange/pull-products', require1CAuth, handle1CPullProducts);
+
+// Optional recovery endpoint if 1C crashed mid-import and needs to return a pulled batch back to ready_for_1c
+app.post('/api/1c/exchange/requeue', require1CAuth, async (req, res) => {
+  try {
+    const batchId = cleanOptStr(req.body?.batchId, 120);
+    const ids = Array.isArray(req.body?.ids)
+      ? req.body.ids.map(parsePositiveInt).filter(Boolean)
+      : [];
+
+    if (!batchId && ids.length === 0) {
+      return res.status(400).json({ error: 'Укажите batchId или массив ids' });
+    }
+
+    const where = batchId
+      ? { pullBatchId: batchId, status: 'archived' }
+      : { id: { in: ids }, status: 'archived' };
+
+    const result = await prisma.productDraft.updateMany({
+      where,
+      data: { status: 'ready_for_1c', pulledAt: null, pullBatchId: null }
+    });
+
+    res.json({ ok: true, requeuedCount: result.count });
+  } catch (err) {
+    return sendServerError(res, '1c/exchange/requeue', err);
   }
 });
 

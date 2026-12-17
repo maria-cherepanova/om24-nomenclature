@@ -1,53 +1,111 @@
 # Интеграция `om24-nomenclature` с 1С
 
-Сервис: `https://nomenclature.37-60-246-45.nip.io`
+Базовый URL сервиса: `https://nomenclature.37-60-246-45.nip.io`  
+Авторизация для всех запросов со стороны 1С (обязательный HTTP-заголовок):
 
-## 1. Выгрузка полного справочника 1С в сервис (для антидублей)
+`x-1c-token: <ONE_C_SECRET>`  
+*(также поддерживаются `x-api-key: <ONE_C_SECRET>` или `Authorization: Bearer <ONE_C_SECRET>`)*
 
-**Endpoint:** `POST /api/1c/sync-catalog`  
-**Заголовок (обязательно для всех эндпоинтов `/api/1c/sync-catalog`, `/api/1c/pending`, `/api/1c/confirm`):** `x-1c-token: <ONE_C_SECRET>`
+---
 
+## 1. Забор новых товаров по таймеру 1С (с авто-архивацией)
+
+Аналогично Прайс-ассистенту (`/api/1c/exchange/pull-prices`): карточки накапливаются в статусе `ready_for_1c`. Когда 1С обращается по расписанию к этому эндпоинту, сервис **атомарно в транзакции** отдаёт все готовые товары и **сразу переводит их в архив (`status = archived`, заполняются `pulledAt` и `pullBatchId`)**.
+
+При следующем запуске таймера 1С повторно эти товары **никогда не получит** — дублей при повторной загрузке не будет.
+
+**Endpoint (JSON, по умолчанию):**  
+`GET https://nomenclature.37-60-246-45.nip.io/api/1c/exchange/pull-products`  
+*(допускается также `POST` на этот же URL)*
+
+**Ответ при наличии новых товаров (`200 OK`):**
 ```json
 {
+  "ok": true,
+  "batchId": "pull_7b1f...",
+  "pulledAt": "2026-12-17T15:10:00.000Z",
+  "count": 1,
   "items": [
     {
-      "code1C": "000000550",
-      "name": "Клей-карандаш, (15г), E41203",
-      "article": "E41203",
-      "barcode": "4044572412034",
-      "barcodes": ["4044572412034"],
-      "unit": "шт",
-      "category": "Канцтовары / Офисные принадлежности",
+      "id": 42,
+      "status": "archived",
+      "name": "Клей-олівець Economix 21 г PVA E41204",
+      "fullName1C": "Клей-олівець Economix, 21 г, PVA, E41204",
+      "nameUk": "Клей-олівець Economix 21 г PVA E41204",
+      "nameRu": "Клей-карандаш Economix 21 г PVA E41204",
+      "brand": "Economix",
+      "countryOfOrigin": "Україна",
+      "article": "E41204",
+      "manufacturerSku": "E41204",
+      "barcode": "4044572412041",
+      "barcodes": ["4044572412041"],
+      "category1C": "Канцтовары / Офисные принадлежности",
+      "nomenclatureType": "Товар",
       "assortimentType": "Прайс",
+      "unit": "шт",
+      "packQty": 1,
+      "packUnit": "уп (24 шт)",
+      "orderMultiple": 1,
+      "boxQty": 24,
+      "priceIn": 14.5,
+      "priceSite": 24.9,
       "vatRate": "20%",
-      "uktzed": "3506 10 00 90"
+      "uktzed": "3506 10 00 90",
+      "dk021": "24911200-5",
+      "weightKg": 0.032,
+      "dimensions": { "length": 105, "width": 25, "depth": 25, "unit": "мм", "formatted": "105×25×25 мм" },
+      "imageUrl": "https://nomenclature.37-60-246-45.nip.io/api/images/....jpg",
+      "descriptionUk": "...",
+      "descriptionRu": "...",
+      "applicationHtml": "<ul><li>...</li></ul>",
+      "characteristicsHtml": "<table>...</table>",
+      "attributes": [
+        { "nameUk": "Вага", "nameRu": "Вес", "valueUk": "21 г", "valueRu": "21 г" }
+      ],
+      "siteFlags": {
+        "inStock": true,
+        "onOrder": false,
+        "bestseller": false,
+        "wholesaleCheaper": false,
+        "nicePrice": false,
+        "prof": false
+      },
+      "createdByEmail": "manager@officem.com.ua",
+      "createdByName": "Мария Черепанова",
+      "createdAt": "2026-12-17T15:05:00.000Z",
+      "pulledAt": "2026-12-17T15:10:00.000Z",
+      "pullBatchId": "pull_7b1f..."
     }
   ]
 }
 ```
 
-## 2. Получение очереди новых карточек из CRM в 1С
-
-**Endpoint:** `GET /api/1c/pending`  
-Возвращает JSON-массив карточек со статусом `ready_for_1c`:
-- `id` — внутренний ID заявки в CRM
-- `name`, `fullName1C` — рабочее и стандартизированное наименование
-- `brand`, `article`, `barcode`
-- `unit`, `packUnit`, `packQty`
-- `vatRate`, `category1C`, `nomenclatureType`, `uktzed`, `dk021`, `weightKg`
-
-## 3. Подтверждение создания карточки в 1С
-
-**Endpoint:** `POST /api/1c/confirm`
+**Ответ, если новых товаров нет (`200 OK`):**
 ```json
 {
-  "id": 15,
-  "code1C": "000039120"
+  "ok": true,
+  "batchId": null,
+  "pulledAt": "2026-12-17T15:15:00.000Z",
+  "count": 0,
+  "items": []
 }
 ```
-После вызова статус карточки в CRM переводится в `synced_1c`, а присвоенный `code1C` сохраняется в таблице.
 
-## 4. Ручная / полуавтоматическая выгрузка без доработки 1С
+**Вариант в XML (если 1С удобнее XML):**  
+`GET https://nomenclature.37-60-246-45.nip.io/api/1c/exchange/pull-products?format=xml`  
+*(возвращает `<NomenclatureImport>` и также архивирует забранные карточки; заголовки ответа содержат `X-1C-Count` и `X-1C-Batch-Id`).*
 
-- **Excel (`.xlsx`):** `GET /api/products/export/xlsx?status=ready_for_1c`
-- **XML (UTF-8):** `GET /api/products/export/xml?status=ready_for_1c`
+---
+
+## 2. Вспомогательные эндпоинты для 1С
+
+- **Предпросмотр очереди без архивации (read-only):**  
+  `GET /api/1c/pending` → возвращает JSON-массив карточек в `ready_for_1c`, **не** меняя их статус.
+- **Откат пакета в очередь (если 1С упала при записи после получения ответа):**  
+  `POST /api/1c/exchange/requeue`  
+  Тело: `{ "batchId": "pull_..." }` (или `{ "ids": [42, 43] }`) → возвращает указанные карточки обратно в `ready_for_1c`.
+- **Подтверждение присвоенного кода 1С (опционально):**  
+  `POST /api/1c/confirm`  
+  Тело: `{ "id": 42, "code1C": "000039120" }` → переводит карточку из `archived` в `synced_1c` и сохраняет её `code1C`.
+- **Синхронизация полного справочника из 1С (альтернатива синку из Канбана закупок):**  
+  `POST /api/1c/sync-catalog`
