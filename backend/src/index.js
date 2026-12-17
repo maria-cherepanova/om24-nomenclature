@@ -1572,13 +1572,18 @@ app.get('/api/1c/pending', require1CAuth, async (req, res) => {
   }
 });
 
+// TEMPORARY RULE (until explicitly cancelled by user):
+// 1C exchange endpoints must NEVER archive, hide, or remove queued products from ready_for_1c
+// under any circumstances (ignores ?archive=1, ONE_C_ARCHIVE_ON_PULL, and keeps status on /api/1c/confirm).
+const TEMPORARY_1C_PRESERVE_QUEUE = true;
+
 // Main 1C timer endpoint (like Price Assistant /api/1c/exchange/pull-prices):
-// Atomically fetches all queued products (status = ready_for_1c) and archives them when ONE_C_ARCHIVE_ON_PULL === 'true'.
-// TEMPORARY MODE: while ONE_C_ARCHIVE_ON_PULL !== 'true', reading does NOT remove/archive items so 1C can test repeatedly.
+// Normally atomically fetches queued products (status = ready_for_1c) and archives them,
+// but while TEMPORARY_1C_PRESERVE_QUEUE === true it NEVER archives or removes anything.
 async function handle1CPullProducts(req, res) {
   try {
     const now = new Date();
-    const archiveOnPull = process.env.ONE_C_ARCHIVE_ON_PULL === 'true' || req.query.archive === '1';
+    const archiveOnPull = !TEMPORARY_1C_PRESERVE_QUEUE && (process.env.ONE_C_ARCHIVE_ON_PULL === 'true' || req.query.archive === '1');
     const batchId = `pull_${crypto.randomUUID()}`;
     const format = String(req.query.format || req.body?.format || 'json').toLowerCase();
     const baseUrl = getPublicBaseUrl(req);
@@ -1698,6 +1703,14 @@ app.post('/api/1c/confirm', require1CAuth, async (req, res) => {
 
     if (!Array.isArray(req.body) && !Array.isArray(req.body?.items)) {
       const single = normalized[0];
+      if (TEMPORARY_1C_PRESERVE_QUEUE) {
+        const item = await prisma.productDraft.findUnique({ where: { id: single.id } });
+        if (!item) {
+          return res.status(404).json({ error: 'Карточка не найдена' });
+        }
+        console.log(`[1C CONFIRM] Temporary preserve rule active: acknowledged id=${item.id} without changing status`);
+        return res.json({ ok: true, preservedInQueue: true, ...serializeDraftForUi(item) });
+      }
       const item = await prisma.productDraft.update({
         where: { id: single.id },
         data: {
@@ -1711,6 +1724,15 @@ app.post('/api/1c/confirm', require1CAuth, async (req, res) => {
     const updated = [];
     const notFound = [];
     for (const entry of normalized) {
+      if (TEMPORARY_1C_PRESERVE_QUEUE) {
+        const item = await prisma.productDraft.findUnique({ where: { id: entry.id } });
+        if (!item) {
+          notFound.push(entry.id);
+        } else {
+          updated.push({ id: item.id, code1C: entry.code1C || item.code1C, status: item.status });
+        }
+        continue;
+      }
       try {
         const item = await prisma.productDraft.update({
           where: { id: entry.id },
@@ -1724,6 +1746,10 @@ app.post('/api/1c/confirm', require1CAuth, async (req, res) => {
         if (e.code === 'P2025') notFound.push(entry.id);
         else throw e;
       }
+    }
+    if (TEMPORARY_1C_PRESERVE_QUEUE) {
+      console.log(`[1C CONFIRM] Temporary preserve rule active: acknowledged ${updated.length} items without changing status`);
+      return res.json({ ok: true, preservedInQueue: true, confirmedCount: updated.length, notFound, updated });
     }
     return res.json({ ok: true, confirmedCount: updated.length, notFound, updated });
   } catch (err) {
