@@ -454,6 +454,30 @@ export default function App() {
       if (event.data.type === 'CRM_LANGUAGE_CHANGE' && event.data.language) {
         setLanguage(event.data.language === 'ua' || event.data.language === 'uk' ? 'ua' : 'ru');
       }
+      if (event.data.type === 'CRM_SSO_REFRESH' && typeof event.data.ssoToken === 'string' && event.data.ssoToken) {
+        initialSsoRef.current = event.data.ssoToken;
+        fetch('/api/sso/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ssoToken: event.data.ssoToken })
+        })
+          .then(async (r) => {
+            if (!r.ok) {
+              saveSessionToken('');
+              setAuthStatus('unauthorized');
+              return;
+            }
+            const data = await r.json();
+            if (data?.sessionToken) {
+              saveSessionToken(data.sessionToken);
+              if (data.user) setUser(data.user);
+              setAuthStatus('authenticated');
+              loadProducts();
+              loadCatalogStats();
+            }
+          })
+          .catch(() => {});
+      }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);

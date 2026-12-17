@@ -107,6 +107,34 @@ function safeEqual(a, b) {
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
+function parseAllowedTabs(allowedTabs) {
+  if (Array.isArray(allowedTabs)) {
+    return allowedTabs.map((s) => String(s || '').trim()).filter(Boolean);
+  }
+  if (typeof allowedTabs === 'string' && allowedTabs.trim()) {
+    const raw = allowedTabs.trim();
+    if (raw.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.map((s) => String(s || '').trim()).filter(Boolean) : [];
+      } catch (_) {
+        return [];
+      }
+    }
+    return raw.split(',').map((s) => s.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+function canAccessNomenclatureSso(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  const role = String(payload.role || '').trim().toUpperCase();
+  if (role === 'SYSADMIN' || payload.isChiefAdmin === true) return true;
+  if (role === 'ADMIN' && payload.allowedTabs === undefined) return true;
+  const tabs = parseAllowedTabs(payload.allowedTabs);
+  return tabs.includes('nomenclature');
+}
+
 function issueSessionToken(userPayload) {
   const secret = getSessionSecret();
   if (!secret) throw new Error('Session secret is not configured');
@@ -115,6 +143,8 @@ function issueSessionToken(userPayload) {
     name: String(userPayload.name || ''),
     role: String(userPayload.role || ''),
     department: userPayload.department ? String(userPayload.department) : null,
+    allowedTabs: typeof userPayload.allowedTabs === 'string' ? userPayload.allowedTabs : parseAllowedTabs(userPayload.allowedTabs).join(','),
+    isChiefAdmin: Boolean(userPayload.isChiefAdmin),
     type: 'nom_session',
     iat: Date.now(),
     exp: Date.now() + SESSION_TTL_MS
@@ -152,6 +182,9 @@ function requireUserAuth(req, res, next) {
   const user = verifySessionToken(token);
   if (!user) {
     return res.status(401).json({ error: 'Сессия недействительна или истекла' });
+  }
+  if (!canAccessNomenclatureSso(user)) {
+    return res.status(403).json({ error: 'Доступ к модулю «Создание товаров» запрещён в CRM' });
   }
   req.user = user;
   next();
@@ -521,6 +554,9 @@ app.post('/api/sso/verify', authLimiter, (req, res) => {
     }
     if (payload.exp && Date.now() > payload.exp) {
       return res.status(401).json({ error: 'SSO token expired' });
+    }
+    if (!canAccessNomenclatureSso(payload)) {
+      return res.status(403).json({ error: 'Доступ к модулю «Создание товаров» запрещён в CRM' });
     }
 
     const sessionToken = issueSessionToken(payload);
