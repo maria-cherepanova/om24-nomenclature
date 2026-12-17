@@ -1573,11 +1573,12 @@ app.get('/api/1c/pending', require1CAuth, async (req, res) => {
 });
 
 // Main 1C timer endpoint (like Price Assistant /api/1c/exchange/pull-prices):
-// Atomically fetches all queued products (status = ready_for_1c) and immediately archives them (status = archived)
-// so repeated timer polls never produce duplicates in 1C.
+// Atomically fetches all queued products (status = ready_for_1c) and archives them when ONE_C_ARCHIVE_ON_PULL === 'true'.
+// TEMPORARY MODE: while ONE_C_ARCHIVE_ON_PULL !== 'true', reading does NOT remove/archive items so 1C can test repeatedly.
 async function handle1CPullProducts(req, res) {
   try {
     const now = new Date();
+    const archiveOnPull = process.env.ONE_C_ARCHIVE_ON_PULL === 'true' || req.query.archive === '1';
     const batchId = `pull_${crypto.randomUUID()}`;
     const format = String(req.query.format || req.body?.format || 'json').toLowerCase();
     const baseUrl = getPublicBaseUrl(req);
@@ -1588,6 +1589,10 @@ async function handle1CPullProducts(req, res) {
         orderBy: { createdAt: 'asc' }
       });
       if (!ready.length) return [];
+
+      if (!archiveOnPull) {
+        return ready;
+      }
 
       await tx.productDraft.updateMany({
         where: {
@@ -1612,7 +1617,7 @@ async function handle1CPullProducts(req, res) {
     if (format === 'xml') {
       const xml = buildXml1C(pulled, baseUrl);
       res.setHeader('Content-Type', 'application/xml; charset=utf-8');
-      if (pulled.length > 0) {
+      if (pulled.length > 0 && archiveOnPull) {
         res.setHeader('X-1C-Batch-Id', batchId);
       }
       res.setHeader('X-1C-Count', String(pulled.length));
@@ -1624,16 +1629,18 @@ async function handle1CPullProducts(req, res) {
         ok: true,
         batchId: null,
         pulledAt: now.toISOString(),
+        archived: false,
         count: 0,
         items: []
       });
     }
 
-    console.log(`[1C PULL] 1C pulled ${pulled.length} products (batch=${batchId}) -> archived`);
+    console.log(`[1C PULL] 1C pulled ${pulled.length} products (archived=${archiveOnPull}${archiveOnPull ? ', batch=' + batchId : ''})`);
     return res.json({
       ok: true,
-      batchId,
+      batchId: archiveOnPull ? batchId : null,
       pulledAt: now.toISOString(),
+      archived: archiveOnPull,
       count: pulled.length,
       items: pulled.map(p => serializeProductFor1C(p, baseUrl))
     });
@@ -1674,16 +1681,51 @@ app.post('/api/1c/exchange/requeue', require1CAuth, async (req, res) => {
 
 app.post('/api/1c/confirm', require1CAuth, async (req, res) => {
   try {
-    const id = parsePositiveInt(req.body?.id);
-    const code1C = cleanOptStr(req.body?.code1C, 64);
-    if (!id || !code1C) {
-      return res.status(400).json({ error: 'Укажите корректные id и code1C' });
+    const entries = Array.isArray(req.body)
+      ? req.body
+      : (Array.isArray(req.body?.items) ? req.body.items : [req.body]);
+
+    const normalized = entries
+      .map(e => ({
+        id: parsePositiveInt(e?.id),
+        code1C: cleanOptStr(e?.code1C, 64)
+      }))
+      .filter(e => e.id);
+
+    if (!normalized.length) {
+      return res.status(400).json({ error: 'Укажите id (или массив items: [{ id, code1C }])' });
     }
-    const item = await prisma.productDraft.update({
-      where: { id },
-      data: { status: 'synced_1c', code1C }
-    });
-    res.json(item);
+
+    if (!Array.isArray(req.body) && !Array.isArray(req.body?.items)) {
+      const single = normalized[0];
+      const item = await prisma.productDraft.update({
+        where: { id: single.id },
+        data: {
+          status: 'synced_1c',
+          ...(single.code1C ? { code1C: single.code1C } : {})
+        }
+      });
+      return res.json({ ok: true, ...serializeDraftForUi(item) });
+    }
+
+    const updated = [];
+    const notFound = [];
+    for (const entry of normalized) {
+      try {
+        const item = await prisma.productDraft.update({
+          where: { id: entry.id },
+          data: {
+            status: 'synced_1c',
+            ...(entry.code1C ? { code1C: entry.code1C } : {})
+          }
+        });
+        updated.push({ id: item.id, code1C: item.code1C, status: item.status });
+      } catch (e) {
+        if (e.code === 'P2025') notFound.push(entry.id);
+        else throw e;
+      }
+    }
+    return res.json({ ok: true, confirmedCount: updated.length, notFound, updated });
   } catch (err) {
     if (err.code === 'P2025') {
       return res.status(404).json({ error: 'Карточка не найдена' });
